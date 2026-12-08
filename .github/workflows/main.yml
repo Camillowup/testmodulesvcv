@@ -13,6 +13,8 @@ on:
       - ".github/workflows/kratz.yml"
       - "mapx/**"
       - ".github/workflows/mapx.yml"
+      - "genra-beben/**"
+      - ".github/workflows/beben.yml"
   workflow_dispatch:
 
 permissions:

@@ -51,6 +51,13 @@ Neon-Vocoder KEHLE (24 HP, NEON-TERRAIN). Bleibt einzeln, bis er funktioniert; d
   und eingebaut (V/OCT + GATE, Follow GENRA, ohne Kabel C-Moll), alle acht CHARACTER und ihre Figuren, FORMANT/SHIFT,
   SIBIL, FREEZE, HOLD, Lautstärke der 16 Presets mit echter Stimme (ausgesteuert nur mit einer Test-Stimme), CPU.
 
+## GENRA BEBEN VCV (eigenes Test-Plugin in `genra-beben/`, seit 8. Dez. 2026)
+Bass-Synth BEBEN (33 HP, Look von GENRA TECHNO, Bass-Grün; Effekte dunkelgrün). Drei Schichten SUB/BODY/TOP, Filter mit
+eigener Hüllkurve, LFO mit 3 Zielen (SYNC 1 Bar … 1/64, punktiert, Triolen), 4 FX-Plätze, FX MACRO, MONO/LEGATO/POLY 4.
+Gemeinsame Teile kommen aus Genra-for-Vcv (Zweig `umbau`, `shared/src` + GRUNDs `GrundDsp.hpp`), damit Follow mit
+GENRA CHOP / TECHNO geht. Bleibt einzeln, bis es gut klingt; dann Umzug in die Pakete (Plugin und `beben.yml` raus).
+- 2.0.0 gebaut (Test). Offen: **K-WASUB als BODY-Modell** (Firmware-Kern pro Stimme), Presets nach Gehör prüfen.
+
 ## GENRA KRATZ VCV (eigenes Test-Plugin in `genra-kratz/`, seit 24. Nov. 2026)
 Scratch-Modul KRATZ (24 HP, Look von GENRA TECHNO). Bleibt einzeln, bis es funktioniert; dann Umzug ins Plugin
 GENRA TECHNO (Repo Technogen; dort die eigene Kopie von Follow/Link statt `genra/Follow.cpp`) und im selben Schritt hier
