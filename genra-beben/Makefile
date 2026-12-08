@@ -7,7 +7,9 @@ SOURCES += $(wildcard src/*.cpp) $(wildcard src/*/*.cpp)
 DISTRIBUTABLES += res
 DISTRIBUTABLES += $(wildcard LICENSE*)
 
+ifeq ($(filter genra-src,$(MAKECMDGOALS)),)
 include $(RACK_DIR)/arch.mk
+endif
 
 # The shared parts of the GENRA family (knobs, Follow GENRA CHOP / TECHNO, the link hub, MONO's filters, SCHMELZ's
 # reverb) and GRUND's basses come fresh from Genra-for-Vcv (branch umbau) before every build. The link hub must be the
@@ -33,4 +35,6 @@ ifndef ARCH_WIN
 	LDFLAGS += -lpthread
 endif
 
+ifeq ($(filter genra-src,$(MAKECMDGOALS)),)
 include $(RACK_DIR)/plugin.mk
+endif

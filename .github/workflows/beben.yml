@@ -36,7 +36,15 @@ jobs:
             mingw-w64-x86_64-gcc
 
       - name: Fetch GENRA's shared parts (Genra-for-Vcv, branch umbau)
-        run: make genra-src
+        shell: bash
+        working-directory: genra-beben
+        run: |
+          git clone -q --depth 1 -b umbau https://github.com/Camillowup/Genra-for-Vcv .genra-repo
+          cp -r .genra-repo/shared/src genra
+          mkdir -p genra/grund && cp .genra-repo/instruments/src/grund/GrundDsp.hpp .genra-repo/instruments/src/grund/GrundPresets.hpp genra/grund/
+          sed -i 's|\.\./\.\./\.\./shared/src/|../|g' genra/grund/GrundDsp.hpp genra/grund/GrundPresets.hpp
+          mkdir -p res && cp -r .genra-repo/techno/res/knob res/knob
+          rm -rf .genra-repo
 
       - name: Engine test (every preset, every model, every effect type)
         run: |
@@ -81,7 +89,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Fetch GENRA's shared parts
-        run: make genra-src
+        run: |
+          git clone -q --depth 1 -b umbau https://github.com/Camillowup/Genra-for-Vcv .genra-repo
+          cp -r .genra-repo/shared/src genra
+          mkdir -p genra/grund && cp .genra-repo/instruments/src/grund/GrundDsp.hpp .genra-repo/instruments/src/grund/GrundPresets.hpp genra/grund/
+          sed -i.bak 's|\.\./\.\./\.\./shared/src/|../|g' genra/grund/GrundDsp.hpp genra/grund/GrundPresets.hpp && rm -f genra/grund/*.bak
+          mkdir -p res && cp -r .genra-repo/techno/res/knob res/knob
+          rm -rf .genra-repo
       - name: Download Rack SDK
         run: |
           curl -sSL -o sdk.zip https://vcvrack.com/downloads/Rack-SDK-latest-mac-${{ matrix.arch }}.zip
