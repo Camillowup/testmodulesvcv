@@ -1,5 +1,9 @@
 # GENRA Kiste – changelog
 
+### 2.1.1 (15 Dec 2026, test build, no release)
+- Fix: pressing a PAD crashed Rack. The worker thread asked Rack for the patch's folder, which only the UI thread may
+  do; the UI thread now keeps that folder for it.
+
 ### 2.1.0 (15 Dec 2026, test build, no release)
 - **PADS** instead of DRUMS: 8 pads keep loops (empty: keep the loop playing; full: play it in time), with 8 trigger
   inputs; right-click: keep again, clear, save the loop as WAV raw or as heard (`KEEP\Loops`). Saved with the patch.

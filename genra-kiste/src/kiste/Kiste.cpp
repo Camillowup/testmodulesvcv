@@ -637,7 +637,18 @@ struct Kiste : Module {
 	}
 
 	// ---------------------------------------------------------------- the PADS (worker)
-	std::string padFile(int i) { return system::join(getPatchStorageDirectory(), string::f("pad%d.wav", i + 1)); }
+	// The patch's own folder for the PADS' WAVs. Only the UI thread may ask Rack for it (APP exists per thread: on the
+	// worker it is null, which crashed 2.1.0), so uiStep keeps it here.
+	std::mutex dirMx;
+	std::string storageDir; // under dirMx
+	std::string padDir() {
+		std::lock_guard<std::mutex> lk(dirMx);
+		return storageDir;
+	}
+	std::string padFile(int i) {
+		std::string d = padDir();
+		return d.empty() ? "" : system::join(d, string::f("pad%d.wav", i + 1));
+	}
 
 	void setPadBits() {
 		int bits = 0;
@@ -703,8 +714,13 @@ struct Kiste : Module {
 		for (double& v : lp.beatPos)
 			v -= s0;
 		lp.beat = 0;
-		system::createDirectories(createPatchStorageDirectory());
-		if (!writeWav(padFile(i), nr->audio, 0, nr->audio.frames(), 32)) {
+		std::string file = padFile(i);
+		if (file.empty()) {
+			setStatus("PAD NOT SAVED · TRY AGAIN");
+			return;
+		}
+		system::createDirectories(padDir());
+		if (!writeWav(file, nr->audio, 0, nr->audio.frames(), 32)) {
 			setStatus("PAD NOT SAVED");
 			return;
 		}
@@ -717,7 +733,9 @@ struct Kiste : Module {
 	void clearPad(int i) {
 		if (!pads[i].rec)
 			return;
-		system::remove(padFile(i));
+		std::string file = padFile(i);
+		if (!file.empty())
+			system::remove(file);
 		pads[i] = Pad();
 		if (curPad == i)
 			curPad = -1, padActive = -1;
@@ -925,7 +943,7 @@ struct Kiste : Module {
 			freeRetired();
 			// the PADS of the patch
 			json_t* pj = nullptr;
-			{
+			if (!padDir().empty()) {
 				std::lock_guard<std::mutex> lk(wmx);
 				std::swap(pj, padJson);
 			}
@@ -1114,6 +1132,17 @@ struct Kiste : Module {
 	// ---------------------------------------------------------------- the UI thread
 	float findT = 0.f;
 	void uiStep(float dt) {
+		if (id >= 0) {
+			std::string d;
+			try {
+				d = getPatchStorageDirectory();
+			}
+			catch (...) {
+			}
+			std::lock_guard<std::mutex> lk(dirMx);
+			if (d != storageDir)
+				storageDir = d;
+		}
 		findT -= dt;
 		if (findT > 0.f)
 			return;
