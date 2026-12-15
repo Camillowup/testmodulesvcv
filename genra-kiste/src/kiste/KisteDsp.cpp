@@ -500,11 +500,11 @@ static void analyseForm(const std::vector<ChromaFrame>& frames, Analysis& an) {
 	std::sort(cand.begin(), cand.end(), [&](int x, int y) { return nov[x] > nov[y]; });
 	std::vector<int> chosen;
 	for (int c : cand) {
-		bool near = c < 4 || c > nBars - 4;
+		bool tooClose = c < 4 || c > nBars - 4;
 		for (int q : chosen)
 			if (std::abs(q - c) < 4)
-				near = true;
-		if (!near)
+				tooClose = true;
+		if (!tooClose)
 			chosen.push_back(c);
 	}
 	std::sort(chosen.begin(), chosen.end());
