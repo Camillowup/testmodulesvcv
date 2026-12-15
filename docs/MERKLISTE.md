@@ -69,7 +69,8 @@ Genra-for-Vcv **umbau** `shared/src` (wie GENRA CHOP/TECHNO, sonst passt der Lin
   Display (für CHOP später), Takt-Eins über Akkordwechsel, FOLDER ohne Neu-Scan (eigener Index pro Ordner), CRUSH
   wärmer, feiner dehnen ab 25 %, Clear all pads. In Rack prüfen (v. a. Poppen bei grossen Sprüngen, PART an echten Songs).
 - Später: KISTE ins Plugin GENRA CHOP umziehen (nach erfolgreichem Test), Loop als Chop-Sample an GENRA CHOP (Akkorde
-  und Tonart dort), Groove ans Hauptmodul, Stems mit KI, Filter COUNTRY, FLAC-Tags.
+  und Tonart dort), Groove ans Hauptmodul, Stems mit KI (nur wenn sie wirklich gut klingen; dann als Hauptteil des Panels, jeder
+  Stem einzeln abspeicherbar), Filter COUNTRY, FLAC-Tags.
 
 ## GENRA KRATZ VCV (eigenes Test-Plugin in `genra-kratz/`, seit 24. Nov. 2026)
 Scratch-Modul KRATZ (24 HP, Look von GENRA TECHNO). Bleibt einzeln, bis es funktioniert; dann Umzug ins Plugin
