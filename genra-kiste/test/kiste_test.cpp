@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// KISTE's engine on its own (no Rack): a made-up record of known tempo – chords only, then a drum break, then the full
+// groove – goes through the analysis; tempo, downbeats, FIND and the drum hits are checked, then STRETCH renders.
+//   g++ -O2 -std=c++11 -Idep -Isrc test/kiste_test.cpp src/kiste/KisteDsp.cpp -o kiste_test && ./kiste_test check
+//   ./kiste_test file.mp3        (analyse a real record, writes the loops as WAV next to it: loop_groove.wav …)
+#include "../src/kiste/KisteDsp.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <functional>
+
+using namespace kiste;
+
+static int fails = 0;
+#define CHECK(c, ...)                                                                                                  \
+	do {                                                                                                               \
+		if (!(c)) {                                                                                                    \
+			std::printf("FAIL: " __VA_ARGS__);                                                                         \
+			std::printf("\n");                                                                                         \
+			fails++;                                                                                                   \
+		}                                                                                                              \
+	} while (0)
+
+// a made-up record: 96 BPM, 8 bars chords, 8 bars break (drums only), 16 bars groove (drums + bass + chords)
+static Audio makeRecord(float bpm, double startOffset) {
+	Audio a;
+	a.sr = 44100.f;
+	double beat = 60.0 / bpm * a.sr;
+	int bars = 32;
+	size_t n = (size_t) (startOffset + beat * 4 * bars + a.sr);
+	a.L.assign(n, 0.f);
+	a.R.assign(n, 0.f);
+	std::mt19937 rng(5);
+	std::normal_distribution<float> g(0.f, 1.f);
+	auto add = [&](double at, int len, std::function<float(int)> f) {
+		for (int i = 0; i < len; i++) {
+			size_t k = (size_t) at + i;
+			if (k < n) {
+				float v = f(i);
+				a.L[k] += v, a.R[k] += v;
+			}
+		}
+	};
+	for (int bar = 0; bar < bars; bar++) {
+		bool chords = bar < 8 || bar >= 16, drums = bar >= 8;
+		for (int st = 0; st < 16; st++) {
+			double t = startOffset + (bar * 16 + st) * beat / 4;
+			if (drums) {
+				if (st == 0 || st == 8 || st == 10) // kick
+					add(t, 12000, [&](int i) {
+						float e = std::exp(-i / 2500.f);
+						return 0.9f * e * std::sin(2 * M_PI * (50 + 90 * std::exp(-i / 400.f)) * i / 44100.f);
+					});
+				if (st == 4 || st == 12) // snare
+					add(t, 9000, [&](int i) { return 0.5f * std::exp(-i / 1800.f) * (g(rng) * 0.8f + std::sin(2 * M_PI * 190 * i / 44100.f)); });
+				if (st % 2 == 0) { // hat
+					float x1 = 0;
+					add(t, 2500, [&](int i) {
+						float w = g(rng);
+						float hp = w - x1;
+						x1 = w;
+						return 0.18f * std::exp(-i / 350.f) * hp;
+					});
+				}
+			}
+		}
+		if (chords) { // a chord per bar, held
+			double t = startOffset + bar * 4 * beat;
+			const float fr[3] = {220.f, 277.f, 330.f};
+			add(t, (int) (beat * 4), [&](int i) {
+				float e = std::min(1.f, i / 2000.f) * 0.12f;
+				return e * (std::sin(2 * M_PI * fr[0] * i / 44100.f) + std::sin(2 * M_PI * fr[1] * i / 44100.f) +
+				            std::sin(2 * M_PI * fr[2] * i / 44100.f));
+			});
+		}
+	}
+	return a;
+}
+
+static void writeWav(const std::string& path, const Audio& a) {
+	FILE* f = std::fopen(path.c_str(), "wb");
+	if (!f)
+		return;
+	uint32_t n = (uint32_t) a.frames(), sr = (uint32_t) a.sr, bytes = n * 4;
+	auto w32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f); };
+	auto w16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f); };
+	std::fwrite("RIFF", 1, 4, f), w32(36 + bytes), std::fwrite("WAVEfmt ", 1, 8, f);
+	w32(16), w16(1), w16(2), w32(sr), w32(sr * 4), w16(4), w16(16), std::fwrite("data", 1, 4, f), w32(bytes);
+	for (uint32_t i = 0; i < n; i++)
+		for (int c = 0; c < 2; c++) {
+			float v = std::max(-1.f, std::min(1.f, a.at(c, i)));
+			w16((uint16_t) (int16_t) (v * 32767));
+		}
+	std::fclose(f);
+}
+
+/** The loop played by REPITCH at a tempo (the source map, as the module does it). */
+static Audio playRepitch(const Audio& a, const Loop& lp, float bpm, int repeats) {
+	Audio o;
+	o.sr = 44100.f;
+	double spb16 = 60.0 / bpm / 4 * o.sr;
+	size_t n = (size_t) (spb16 * 16 * lp.bars * repeats);
+	o.L.resize(n), o.R.resize(n);
+	for (size_t i = 0; i < n; i++) {
+		double p = std::fmod(i / spb16, 16.0 * lp.bars);
+		double s = lp.srcAt(p, 0);
+		o.L[i] = readAt(a.L, s);
+		o.R[i] = readAt(a.R.empty() ? a.L : a.R, s);
+	}
+	return o;
+}
+
+int main(int argc, char** argv) {
+	if (argc > 1 && std::string(argv[1]) != "check") {
+		Audio a;
+		std::string err;
+		if (!decodeFile(argv[1], a, err)) {
+			std::printf("decode: %s\n", err.c_str());
+			return 1;
+		}
+		std::printf("%zu frames, %.0f Hz, %s\n", a.frames(), a.sr, a.R.empty() ? "mono" : "stereo");
+		Analysis an;
+		analyse(a, an);
+		std::printf("ok %d  BPM %.2f  beats %zu  downbeat phase %d\n", an.ok, an.bpm, an.beats.size(), an.downPhase);
+		const char* names[NUM_FIND] = {"groove", "break", "music", "any"};
+		int bars = argc > 2 ? std::atoi(argv[2]) : 2;
+		for (int f = 0; f < NUM_FIND; f++) {
+			auto& pl = an.places[barsIndex(bars)][f];
+			std::printf("%-6s:", names[f]);
+			for (auto& p : pl)
+				std::printf(" %.1fs(%.2f)", an.beats[p.beat] / a.sr, p.score);
+			std::printf("\n");
+			if (!pl.empty()) {
+				Loop lp;
+				if (makeLoop(an, pl[0].beat, bars, lp)) {
+					writeWav(std::string("loop_") + names[f] + ".wav", playRepitch(a, lp, 92.f, 4));
+					Audio st;
+					double outLen = 60.0 / 92.0 * 4 * bars * a.sr;
+					if (renderStretched(a, lp, 0, outLen, 0, st)) {
+						Audio rep = st;
+						for (int r = 1; r < 4; r++) {
+							rep.L.insert(rep.L.end(), st.L.begin(), st.L.end());
+							if (!st.R.empty())
+								rep.R.insert(rep.R.end(), st.R.begin(), st.R.end());
+						}
+						writeWav(std::string("loop_") + names[f] + "_stretch.wav", rep);
+					}
+					Hits hits;
+					findHits(an, lp.beat, bars, 0.5f, hits);
+					for (int d = 0; d < NUM_DRUMS; d++) {
+						std::printf("   %c ", "KSH"[d]);
+						for (size_t s = 0; s < hits.steps.size(); s++)
+							std::printf("%c", (hits.steps[s] >> d & 1) ? 'X' : '.');
+						std::printf("\n");
+					}
+				}
+			}
+		}
+		return 0;
+	}
+	// ---- the made-up record
+	for (float bpm : {96.f, 84.f, 122.f}) {
+		double off = 0.37 * 44100;
+		Audio a = makeRecord(bpm, off);
+		Analysis an;
+		analyse(a, an);
+		std::printf("record %.0f BPM: found %.2f, %zu beats, phase %d\n", bpm, an.bpm, an.beats.size(), an.downPhase);
+		CHECK(an.ok, "analysis failed");
+		CHECK(std::fabs(an.bpm - bpm) < bpm * 0.03f, "tempo %.2f instead of %.0f", an.bpm, bpm);
+		// a downbeat near the start of bar 8 (the break)
+		double bar8 = off + 8 * 4 * 60.0 / bpm * 44100;
+		bool found = false;
+		for (size_t i = 0; i < an.beats.size(); i++)
+			if ((((int) i - an.downPhase) % 4 + 4) % 4 == 0 && std::fabs(an.beats[i] - bar8) < 0.03 * 44100)
+				found = true;
+		CHECK(found, "no downbeat at bar 8 (%.0f BPM)", bpm);
+		auto barOf = [&](const Place& p) { return (an.beats[p.beat] - off) / (4 * 60.0 / bpm * 44100); };
+		auto& br = an.places[1][F_BREAK];
+		auto& mu = an.places[1][F_MUSIC];
+		auto& gr = an.places[1][F_GROOVE];
+		CHECK(!br.empty() && !mu.empty() && !gr.empty(), "no places");
+		if (!br.empty()) {
+			double b = barOf(br[0]);
+			std::printf("  BREAK at bar %.2f, MUSIC at bar %.2f, GROOVE at bar %.2f\n", b, barOf(mu[0]), barOf(gr[0]));
+			CHECK(b > 7.9 && b < 14.1, "BREAK not in the break (bar %.2f)", b);
+			CHECK(barOf(mu[0]) < 6.1, "MUSIC not in the intro (bar %.2f)", barOf(mu[0]));
+			CHECK(barOf(gr[0]) > 15.9, "GROOVE not in the groove (bar %.2f)", barOf(gr[0]));
+			Hits h;
+			findHits(an, br[0].beat, 1, 0.5f, h);
+			const char* want[3] = {"X.......X.X.....", "....X.......X...", "X.X.X.X.X.X.X.X."};
+			for (int d = 0; d < NUM_DRUMS; d++) {
+				std::string got;
+				for (auto s : h.steps)
+					got += (s >> d & 1) ? 'X' : '.';
+				std::printf("  %c %s\n", "KSH"[d], got.c_str());
+				int miss = 0;
+				for (int s = 0; s < 16; s++)
+					if (want[d][s] == 'X' && got[s] != 'X')
+						miss++;
+				CHECK(miss <= (d == 2 ? 4 : 0), "drum %d misses %d hits", d, miss);
+			}
+			std::vector<float> L, R;
+			cutOneShot(a, h.best[D_KICK], D_KICK, L, R);
+			CHECK(L.size() > 1000, "no kick cut out");
+			Loop lp;
+			CHECK(makeLoop(an, br[0].beat, 2, lp), "no loop");
+			Audio st;
+			double outLen = 60.0 / 100.0 * 8 * a.sr;
+			CHECK(renderStretched(a, lp, 0, outLen, 0, st) && st.frames() == (size_t) std::llround(outLen), "stretch");
+			bool nan = false;
+			for (float v : st.L)
+				if (!std::isfinite(v))
+					nan = true;
+			CHECK(!nan, "NaN in stretch");
+		}
+	}
+	// the isolator: LOW and MID killed leaves only highs
+	{
+		Isolator iso;
+		iso.setup(44100);
+		float t[3] = {0, 0, 1};
+		double eIn = 0, eOut = 0;
+		for (int i = 0; i < 44100; i++) {
+			float x = std::sin(2 * M_PI * 80 * i / 44100.0), l = x, r = x;
+			iso.process(l, r, t);
+			if (i > 4410)
+				eIn += x * x, eOut += l * l;
+		}
+		CHECK(eOut < eIn * 0.01, "LOW kill leaves %.3f", eOut / eIn);
+		float flat[3] = {1, 1, 1};
+		Isolator iso2;
+		iso2.setup(44100);
+		eIn = eOut = 0;
+		for (int i = 0; i < 44100; i++) {
+			float x = std::sin(2 * M_PI * 1000 * i / 44100.0), l = x, r = x;
+			iso2.process(l, r, flat);
+			if (i > 4410)
+				eIn += x * x, eOut += l * l;
+		}
+		CHECK(std::fabs(eOut / eIn - 1) < 0.05, "flat EQ changes the level %.3f", eOut / eIn);
+	}
+	if (fails)
+		std::printf("%d checks failed\n", fails);
+	else
+		std::printf("all checks passed\n");
+	return fails ? 1 : 0;
+}

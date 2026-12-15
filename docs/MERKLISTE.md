@@ -55,6 +55,14 @@ Neon-Vocoder KEHLE (24 HP, NEON-TERRAIN). Bleibt einzeln, bis er funktioniert; d
 Seit 14./15. Dez. 2026 in GENRA CHOP und GENRA TECHNO (Genra-for-Vcv, `shared/src/beben/`, Version 2.0.1); Plugin
 `genra-beben/` und `beben.yml` hier entfernt. Offen dort: **K-WASUB als BODY-Modell**, Presets nach Gehör prüfen.
 
+## GENRA KISTE (eigenes Test-Plugin in `genra-kiste/`, seit 15. Dez. 2026)
+Plattenkiste KISTE nach Vorbild DIG (Ramzoid), 29 HP, Entwurf 6 (Project-2501/entwuerfe/kiste). Gemeinsame Teile aus
+Genra-for-Vcv **umbau** `shared/src` (wie GENRA CHOP/TECHNO, sonst passt der Link-Hub nicht). Testbuild nur Windows.
+- 2.0.0 gebaut (Test): in Rack prüfen – NEXT mit ARCHIVE (Internet Archive) und LOCAL (Musikordner, Scan), Filter
+  lockern, Loop-Suche GROOVE/BREAK/MUSIC/ANY, LOOP/BACK/KEEP, Follow GENRA (Tempo, BARS, Start/Stop) und CLOCK,
+  STRETCH/REPITCH/SLICE/FREE, Drum-Trigger und One-Shots, Isolator mit Kills, VINYL, GATE/RETRIG, Display, Plattenteller.
+- Noch nicht: Tags (ID3/FLAC) lesen, Groove ans Hauptmodul (Merkliste), Stems mit KI, Filter COUNTRY.
+
 ## GENRA KRATZ VCV (eigenes Test-Plugin in `genra-kratz/`, seit 24. Nov. 2026)
 Scratch-Modul KRATZ (24 HP, Look von GENRA TECHNO). Bleibt einzeln, bis es funktioniert; dann Umzug ins Plugin
 GENRA TECHNO (Repo Technogen; dort die eigene Kopie von Follow/Link statt `genra/Follow.cpp`) und im selben Schritt hier
