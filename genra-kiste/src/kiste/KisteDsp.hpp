@@ -15,6 +15,10 @@
 #include <string>
 #include <vector>
 
+#ifndef M_PI // (not in strict C++11, as with MinGW)
+#define M_PI 3.14159265358979323846
+#endif
+
 namespace kiste {
 
 // ------------------------------------------------------------------------------------------------ audio
