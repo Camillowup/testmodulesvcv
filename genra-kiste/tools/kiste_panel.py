@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The panel of KISTE (the crate digger, GENRA Test) in the GENRA look (tools/gpanel.py). Approved sketch 9 (2.2):
-Project-2501/entwuerfe/kiste/kiste_entwurf9.png - no record, flat DIG and SEARCH (fields beside the controls), a taller
-wave display, TIME AUTO / 1/2 / 1x / x2. 39 HP.
+"""The panel of KISTE (the crate digger, GENRA Test) in the GENRA look (tools/gpanel.py). 2.3: sketch 10 without SAVE and
+BEST (Project-2501/entwuerfe/kiste/kiste_entwurf10.png; Bastian 15.12.2026: save by right-click, only the best model):
+STEMS (DRUMS, BASS, VOCAL, OTHER: level + MUTE), mute gates M DRUM .. M OTH, an output per stem. Before: sketch 9.
 
 Usage:  kiste_panel.py real           -> res/Kiste.svg (text as paths) + src/kiste/KisteLayout.hpp (mm)
         kiste_panel.py preview OUT.png
@@ -15,7 +15,7 @@ from gpanel import TXT, DIM  # noqa: E402,F401
 
 ACC = "#2ec4b6"
 SPEC = dict(
-    name="KISTE", sub="GENRA · CRATE DIGGER", subshort="CRATE DIGGER", acc=ACC, preset="01  SOUL 70S", screen=118,
+    name="KISTE", sub="GENRA · CRATE DIGGER", subshort="CRATE DIGGER", acc=ACC, preset="01  SOUL 70S", screen=160,
     rows=[
         [dict(title="DIG", sidew=28, sidefields=[[("FIND", "GROOVE", "FIND")], [("TIME", "", "")]],
               cols=[[("button", "NEXT", "NEXT")], [("button", "LOOP", "LOOP")], [("button", "BACK", "BACK")],
@@ -28,6 +28,10 @@ SPEC = dict(
                                   [("button", "PAD2", "2"), ("button", "PAD6", "6")],
                                   [("button", "PAD3", "3"), ("button", "PAD7", "7")],
                                   [("button", "PAD4", "4"), ("button", "PAD8", "8")]]),
+         dict(title="STEMS", cols=[[("knob", "SDR", "DRUMS"), ("button", "MDR", "MUTE")],
+                                   [("knob", "SBS", "BASS"), ("button", "MBS", "MUTE")],
+                                   [("knob", "SVO", "VOCAL"), ("button", "MVO", "MUTE")],
+                                   [("knob", "SOT", "OTHER"), ("button", "MOT", "MUTE")]]),
          dict(title="EQ", cols=[[("knob", "EQLOW", "LOW"), ("button", "KLOW", "KILL")],
                                 [("knob", "EQMID", "MID"), ("button", "KMID", "KILL")],
                                 [("knob", "EQHIGH", "HIGH"), ("button", "KHIGH", "KILL")]]),
@@ -40,19 +44,19 @@ SPEC = dict(
     strip=[("GATE", "GATE"), ("VEL", "VEL")], sync=[("CLOCK", "CLOCK"), ("RESET", "RESET"), ("RETRIG", "RETRIG")],
     cvs=[[("NEXT_IN", "NEXT"), ("LOOP_IN", "LOOP"), ("POS_IN", "POS"), ("START_IN", "START"), ("PITCH_IN", "PITCH")],
          [("KLOW_IN", "K LOW"), ("KMID_IN", "K MID"), ("KHIGH_IN", "K HIGH")],
+         [("MDR_IN", "M DRUM"), ("MBS_IN", "M BASS"), ("MVO_IN", "M VOX"), ("MOT_IN", "M OTH")],
          [("PI1", "PAD 1"), ("PI2", "PAD 2"), ("PI3", "PAD 3"), ("PI4", "PAD 4")],
          [("PI5", "PAD 5"), ("PI6", "PAD 6"), ("PI7", "PAD 7"), ("PI8", "PAD 8")]],
-    nosplit=True, outs=[("OUT_L", "L"), ("OUT_R", "R")])
+    nosplit=True, outs=[("O_DR", "DRUMS"), ("O_BS", "BASS"), ("O_VO", "VOCAL"), ("O_OT", "OTHER"), ("OUT_L", "L"), ("OUT_R", "R")])
 
 # the jacks: PAD 1-4 above PAD 5-8, both at the start of their row
 _jack_rows = gpanel.jack_rows
 
 
 def _rows(spec, W):
-    pads1 = ("cv", spec["cvs"][2])
-    pads2 = ("cv", spec["cvs"][3])
-    return [[pads1, ("strip", spec["strip"]), ("sync", spec["sync"]), ("cv", spec["cvs"][0])],
-            [pads2, ("cv", spec["cvs"][1]), ("out", spec["outs"])]]
+    c = spec["cvs"]  # 0: the CV row, 1: kills, 2: stem mutes, 3: PAD 1-4, 4: PAD 5-8
+    return [[("cv", c[3]), ("strip", spec["strip"]), ("sync", spec["sync"]), ("cv", c[0])],
+            [("cv", c[4]), ("cv", c[1]), ("cv", c[2]), ("out", spec["outs"])]]
 
 
 gpanel.jack_rows = _rows
@@ -145,15 +149,29 @@ for i in range(220):
     p.e(f'<line x1="{x:.2f}" y1="{sy + 1 + oh/2 - a:.2f}" x2="{x:.2f}" y2="{sy + 1 + oh/2 + a:.2f}" stroke="{DIM}" stroke-width="0.22"/>', mock=True)
 lx0, lx1 = sx + 1 + (sw - 2) * 0.38, sx + 1 + (sw - 2) * 0.43
 p.e(f'<rect x="{lx0:.2f}" y="{sy + 0.6:.2f}" width="{lx1 - lx0:.2f}" height="{oh + 0.8:.2f}" fill="{ACC}" opacity="0.35" stroke="{ACC}" stroke-width="0.25"/>', mock=True)
-top = sy + oh + 1.6; bh = sh - oh - 4.6; cy = top + bh / 2
-for i in range(200):
-    x = sx + 1 + i * (sw - 2) / 200
-    a = abs(math.sin(i * 0.5) * random.uniform(0.3, 1)) * bh * 0.42
-    if i % 25 < 2: a = bh * 0.48
-    p.e(f'<line x1="{x:.2f}" y1="{cy - a:.2f}" x2="{x:.2f}" y2="{cy + a:.2f}" stroke="{ACC}" stroke-width="0.35" opacity="0.85"/>', mock=True)
+top = sy + oh + 1.6; bh = sh - oh - 4.6
+# the loop as four stems, one lane each
+STEMS = [("DRUMS", "#9b7ce8"), ("BASS", "#6cc46c"), ("VOCAL", "#e87ca8"), ("OTHER", "#2ec4b6")]
+lane = bh / 4
+for si, (nm, col) in enumerate(STEMS):
+    cy = top + lane * (si + 0.5)
+    muted = nm == "VOCAL"
+    for i in range(200):
+        x = sx + 9 + i * (sw - 10) / 200
+        if nm == "DRUMS":
+            a = (lane * 0.46 if i % 25 < 2 else (lane * 0.3 if i % 12 < 1 else lane * 0.06)) * random.uniform(0.6, 1)
+        elif nm == "BASS":
+            a = lane * 0.32 * abs(math.sin(i * 0.12)) * random.uniform(0.7, 1)
+        elif nm == "VOCAL":
+            a = lane * 0.38 * max(0, math.sin(i * 0.05)) * random.uniform(0.5, 1)
+        else:
+            a = lane * 0.22 * random.uniform(0.5, 1)
+        p.e(f'<line x1="{x:.2f}" y1="{cy - a:.2f}" x2="{x:.2f}" y2="{cy + a:.2f}" stroke="{col}" stroke-width="0.3" '
+            f'opacity="{0.25 if muted else 0.9}"/>', mock=True)
+    p.text(sx + 1.2, cy + 0.45, nm, 1.05, DIM if muted else col, 700, "start", 0.1, mock=True)
 px_ = sx + 1 + 0.41 * (sw - 2)
 p.e(f'<line x1="{px_:.2f}" y1="{top:.2f}" x2="{px_:.2f}" y2="{top + bh:.2f}" stroke="#ffffff" stroke-width="0.35"/>', mock=True)
-p.text(sx + 2, sy + sh - 0.7, "FOLLOW · 2 BARS · GROOVE · 96 → 92 BPM · NEXT READY", 1.2, DIM, 600, "start", 0.2, mock=True)
+p.text(sx + 2, sy + sh - 0.7, "FOLLOW · 2 BARS · GROOVE · 96 → 92 BPM · STEMS · NEXT READY", 1.2, DIM, 600, "start", 0.2, mock=True)
 # the BEAT / BAR button in the display (POSITION snaps to it)
 bx, by, bw, bhh = sx + sw - 11.5, sy + sh - 2.9, 10.5, 2.5
 p.e(f'<rect x="{bx:.2f}" y="{by:.2f}" width="{bw:.2f}" height="{bhh:.2f}" rx="0.6" fill="#15171c" stroke="#2c2e36" stroke-width="0.2"/>', mock=True)
@@ -162,7 +180,7 @@ p.text(bx + bw / 4, by + 1.75, "BEAT", 1.1, TXT, 700, "middle", 0.15, mock=True)
 p.text(bx + bw * 3 / 4, by + 1.75, "BAR", 1.1, "#0b0c0f", 700, "middle", 0.15, mock=True)
 ix, iy, k = A["INFO"]
 for i, (t, c) in enumerate([("THE CLASH", TXT), ("“LONDON CALLING” · 1979", ACC), ("PUNK · LOCAL", DIM),
-                            ("134 BPM · LOOP 3 OF 11", DIM)]):
+                            ("134 BPM · G MAJ · LOOP 3 OF 11", DIM)]):
     p.text(ix + 1, iy + 2.6 + i * 2.45, t, 1.5, c, 600, "start", 0.25, mock=True)
 
 

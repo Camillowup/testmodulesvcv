@@ -1,5 +1,18 @@
 # GENRA Kiste – changelog
 
+### 2.3.0 (16 Dec 2026, test build, no release)
+- **STEMS** (panel 51 HP, sketch "Entwurf 10" without SAVE and BEST): the loop split into DRUMS, BASS, VOCAL and OTHER by
+  Demucs v4 fine-tuned (htdemucs_ft, four models) through demucs.cpp. Only on request: turning a STEMS knob or MUTE (or
+  right-click › Split this loop now) splits the loop playing, in the background, with the progress in the display
+  ("STEMS 40 %"); until then the loop plays as before. The model (~340 MB) is not in the plugin: right-click › Download
+  the stem model, once.
+- Per stem: level, MUTE (with a gate input M DRUM … M OTH) and an output (stereo as 2 channels, before EQ and COLOR). The
+  display shows the loop as four lanes, a muted stem faint. STRETCH renders each stem; all SYNC ways and REVERSE work.
+- The stems are kept for BACK (the last 10 loops split, in memory) and on the PADS (saved with the patch). Saving by
+  right-click: on a MUTE (that stem) or the module (all four), WAV into `KEEP\Stems`.
+- **To GENRA CHOP:** KISTE keeps the loop playing ready as WAV (the record's tempo, the stems as mixed, REVERSE as it
+  plays) with its name, tempo, key and chords; GENRA CHOP 2.33.0 takes it by right-click › Receive the loop from KISTE.
+
 ### 2.2.0 (15 Dec 2026, test build, no release)
 - New panel (sketch "Entwurf 9", 39 HP): no turning record; DIG and SEARCH are flat, so the wave display is taller and
   much wider (the whole record above, the loop below, the record's details on the right).

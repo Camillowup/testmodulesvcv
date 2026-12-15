@@ -5,6 +5,9 @@ RACK_DIR ?= ../..
 SOURCES += $(wildcard src/*.cpp) $(wildcard src/*/*.cpp)
 # dr_libs (decoders) and Signalsmith Stretch (STRETCH), both in dep/ (licenses/NOTICE.md)
 FLAGS += -Idep
+# demucs.cpp (the stems, dep/demucs, MIT) needs C++17 and Eigen (header-only, MPL-2.0; MSYS2: mingw-w64-x86_64-eigen3)
+SOURCES += $(wildcard dep/demucs/*.cpp)
+EIGEN_DIR ?= /mingw64/include/eigen3
 
 DISTRIBUTABLES += res
 DISTRIBUTABLES += $(wildcard LICENSE*)
@@ -34,3 +37,8 @@ endif
 endif
 
 include $(RACK_DIR)/plugin.mk
+
+# only these files see Eigen and C++17 (the module itself stays C++11)
+DEMUCS_FLAGS := -std=c++17 -I$(EIGEN_DIR) -Wno-unused-variable -Wno-sign-compare -Wno-unused-but-set-variable -Wno-deprecated-declarations
+build/dep/demucs/%.cpp.o: CXXFLAGS += $(DEMUCS_FLAGS)
+build/src/kiste/KisteStems.cpp.o: CXXFLAGS += $(DEMUCS_FLAGS)

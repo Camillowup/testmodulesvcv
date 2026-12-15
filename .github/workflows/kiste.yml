@@ -48,6 +48,7 @@ jobs:
           install: >-
             make zip tar zstd sed
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-eigen3
 
       - name: "Engine test (a made-up record: tempo, downbeats, GROOVE / BREAK / MUSIC, STRETCH, isolator, COLOR, WAV, tags)"
         run: |
@@ -66,7 +67,7 @@ jobs:
           ls -la $D $D/res
           test -f $D/plugin.dll
           test -f $D/res/Kiste.svg
-          if objdump -p $D/plugin.dll | grep -iE "libstdc"; then echo "plugin.dll loads libstdc++"; exit 1; fi
+          if objdump -p $D/plugin.dll | grep -iE "libstdc|libgomp"; then echo "plugin.dll loads a MinGW DLL"; exit 1; fi
 
       - uses: actions/upload-artifact@v4
         with:

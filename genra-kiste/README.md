@@ -1,6 +1,6 @@
 # GENRA Kiste (test plugin)
 
-**KISTE** – a crate digger for VCV Rack in the GENRA look (39 HP). Press NEXT and KISTE pulls a record, finds a good
+**KISTE** – a crate digger for VCV Rack in the GENRA look (51 HP). Press NEXT and KISTE pulls a record, finds a good
 loop of 1, 2 or 4 bars (or a whole part of the song) and plays it in time. Inspired by the plugin DIG by Ramzoid.
 
 ![KISTE](docs/panels/kiste.png)
@@ -29,6 +29,11 @@ loop of 1, 2 or 4 bars (or a whole part of the song) and plays it in time. Inspi
   in time). Right-click a pad: keep the loop playing there instead, save its loop as WAV (raw: the record's tempo, no
   effects; as heard: the tempo now with EQ, COLOR, VINYL) into `KEEP\Loops`, clear it. The pads are saved with the patch.
   Right-click the module › *Clear all pads*.
+- **STEMS** – DRUMS, BASS, VOCAL, OTHER: a level knob and MUTE each. Turning one (or right-click › *Split this loop
+  now*) splits the loop playing with Demucs v4 (fine-tuned) in the background; the display shows the progress, then the
+  loop as four lanes. The model (~340 MB) is downloaded once: right-click › *Download the stem model*. Split loops stay
+  for BACK (the last 10) and on the pads (with the patch). Right-click a MUTE: save that stem as WAV; the module: all
+  four (`KEEP\Stems`).
 - **EQ** – a DJ isolator: LOW / MID / HIGH (left: gone, middle: flat, right: +6 dB) with KILL buttons and gate inputs.
 - **COLOR** – FILTER (DJ: left low pass, right high pass, middle off), DRIVE (tape), CRUSH (MPC60 … SP-1200 … broken),
   PUNCH (compressor).
@@ -50,7 +55,12 @@ the key and which loop or part plays.
 ## Jacks
 In: PAD 1–8 (play a full pad), GATE, VEL, CLOCK, RESET, RETRIG, NEXT, LOOP, POS (±5 V: POSITION's range), START,
 PITCH (1 V/oct),
-K LOW / K MID / K HIGH (kill gates). Out: L, R.
+K LOW / K MID / K HIGH (kill gates), M DRUM / M BASS / M VOX / M OTH (stem mute gates). Out: DRUMS, BASS, VOCAL,
+OTHER (each stem; stereo as 2 channels), L, R.
+
+## GENRA CHOP
+KISTE keeps the loop playing ready for GENRA CHOP (the record's tempo, its stems as mixed). In GENRA CHOP: right-click
+› *Receive the loop from KISTE* – it is copied into the patch and chopped like any sample.
 
 ## Build
 ```
@@ -60,6 +70,7 @@ make RACK_DIR=/path/to/Rack-SDK dist
 Engine test without Rack: `g++ -O2 -std=c++11 -Idep -Isrc test/kiste_test.cpp src/kiste/KisteDsp.cpp src/kiste/KisteTags.cpp -o kiste_test && ./kiste_test check`
 (or `./kiste_test record.mp3 2` to analyse a real record and write its loops as WAV).
 
-Third-party code: see [licenses/NOTICE.md](licenses/NOTICE.md) (dr_libs, Signalsmith Stretch). Licence: GPL-3.0-only.
+Third-party code: see [licenses/NOTICE.md](licenses/NOTICE.md) (dr_libs, Signalsmith Stretch, demucs.cpp; the stem
+model is downloaded separately). Building needs Eigen (MSYS2: `mingw-w64-x86_64-eigen3`; `make EIGEN_DIR=…`). Licence: GPL-3.0-only.
 
 Samples from records are not cleared by downloading them: clear a sample before you release music with it.

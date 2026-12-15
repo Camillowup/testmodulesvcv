@@ -68,6 +68,10 @@ Genra-for-Vcv **umbau** `shared/src` (wie GENRA CHOP/TECHNO, sonst passt der Lin
   PART (Song-Teile A B A …, Chorus geraten), POSITION (+ CV POS, BEAT/BAR im Display), REVERSE, Tonart + Akkorde im
   Display (für CHOP später), Takt-Eins über Akkordwechsel, FOLDER ohne Neu-Scan (eigener Index pro Ordner), CRUSH
   wärmer, feiner dehnen ab 25 %, Clear all pads. In Rack prüfen (v. a. Poppen bei grossen Sprüngen, PART an echten Songs).
+- 2.3.0 gebaut (Test, 16.12., blind): STEMS mit Demucs (htdemucs_ft über demucs.cpp, Modell per Rechtsklick laden,
+  Trennen auf Wunsch mit %-Anzeige), 4 Pegel + MUTE + Gates + Ausgänge, Stems für BACK (letzte 10) und auf PADS,
+  Speichern per Rechtsklick; Loop für GENRA CHOP bereit (CHOP 2.33.0: Rechtsklick › Receive the loop from KISTE).
+  In Rack prüfen: Download, Dauer der Trennung, Klang, Übergabe. Für einen Release: Eigen auch für Mac/Linux.
 - Später: KISTE ins Plugin GENRA CHOP umziehen (nach erfolgreichem Test), Loop als Chop-Sample an GENRA CHOP (Akkorde
   und Tonart dort), Groove ans Hauptmodul, Stems mit KI (nur wenn sie wirklich gut klingen; dann als Hauptteil des Panels, jeder
   Stem einzeln abspeicherbar; Entwurf 10; nur auf Wunsch trennen mit %-Anzeige, manuell speichern), Filter COUNTRY, FLAC-Tags.

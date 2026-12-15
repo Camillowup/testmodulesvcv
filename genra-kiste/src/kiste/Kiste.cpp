@@ -10,7 +10,10 @@
 // BARS as a knob with PART (the song's parts, found by the analysis), POSITION (moves the loop through the song, on
 // beats or bars), REVERSE, FOLDER (a part of the local folder, no new scan; each root its own index), the key and the
 // chords in the display (for GENRA CHOP later), a warmer CRUSH, finer stretching for big jumps, CLEAR ALL PADS.
-// Approved sketch: Project-2501/entwuerfe/kiste/kiste_entwurf9.png.
+// Approved sketch: Project-2501/entwuerfe/kiste/kiste_entwurf9.png. 2.3: STEMS (Demucs v4 fine-tuned through demucs.cpp,
+// only on request, the model downloaded once by right-click): DRUMS / BASS / VOCAL / OTHER with level, MUTE, gates and
+// outputs; kept for BACK (in memory) and on the PADS (with the patch); saved by right-click. The loop goes to GENRA CHOP
+// (it takes it by right-click › Receive the loop from KISTE). Sketch 10 without SAVE and BEST.
 #include "../../genra/core/Family.hpp"
 #include "../../genra/Follow.hpp"
 #include "../../genra/ui/GenraUI.hpp"
@@ -19,6 +22,7 @@
 #include "KisteSource.hpp"
 #include "KisteTags.hpp"
 #include "KisteLayout.hpp"
+#include "KisteStems.hpp"
 #include <osdialog.h>
 #include <atomic>
 #include <condition_variable>
@@ -70,6 +74,14 @@ struct Rec {
 	int loosen = 0;
 };
 
+/** The stems of a part of a record (a loop with some room around it): DRUMS, BASS, VOCAL, OTHER from `from` on. */
+struct StemSet {
+	std::weak_ptr<Rec> rec; // whose (a PAD: the PAD's own part of the record)
+	double from = 0;        // the record's position of the stems' first sample
+	Audio s[stems::NUM_STEMS];
+	double to() const { return from + s[0].frames(); }
+};
+
 /** What the audio thread plays: built by the worker, never changed after it is handed over. */
 struct Play {
 	std::shared_ptr<Rec> rec;
@@ -84,6 +96,9 @@ struct Play {
 	double nativeBpm = 100;  // the loop's own tempo (the record's, read at tf)
 	int part = -1;           // PART: the song's part playing
 	bool fellBack = false;   // FIND found nothing of its kind: MUSIC instead
+	std::shared_ptr<StemSet> stems;            // (2.3) the loop's stems, if it was split
+	Audio stemStretched[stems::NUM_STEMS];     // STRETCH with stems: each stem rendered
+	std::vector<float> stemWave[stems::NUM_STEMS]; // their pictures
 };
 
 // one step back (BACK): a record and a place in it
@@ -100,6 +115,7 @@ struct Step {
 struct Pad {
 	std::shared_ptr<Rec> rec;
 	Loop loop;
+	std::shared_ptr<StemSet> stems; // (2.3) if the loop was split when it was kept
 };
 static const int NUM_PADS = 8;
 
@@ -117,6 +133,7 @@ struct Kiste : Module {
 		ENUMS(PAD_PARAM, 8),
 		FILTER_PARAM, DRIVE_PARAM, CRUSH_PARAM, PUNCH_PARAM,
 		POS_PARAM, TIME_PARAM, REV_PARAM, // 2.2
+		ENUMS(STEM_PARAM, 4), ENUMS(SMUTE_PARAM, 4), // 2.3
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -126,10 +143,11 @@ struct Kiste : Module {
 		KLOW_INPUT, KMID_INPUT, KHIGH_INPUT,
 		ENUMS(PAD_INPUT, 8),
 		POS_INPUT, // 2.2
+		ENUMS(SMUTE_INPUT, 4), // 2.3
 		INPUTS_LEN
 	};
-	enum OutputId { KICK_OUTPUT, SNARE_OUTPUT, HAT_OUTPUT, L_OUTPUT, R_OUTPUT, OUTPUTS_LEN };
-	enum LightId { NEXT_LIGHT, LOOP_LIGHT, BACK_LIGHT, KEEP_LIGHT, KLOW_LIGHT, KMID_LIGHT, KHIGH_LIGHT, ENUMS(PAD_LIGHT, 8), REV_LIGHT, LIGHTS_LEN };
+	enum OutputId { KICK_OUTPUT, SNARE_OUTPUT, HAT_OUTPUT, L_OUTPUT, R_OUTPUT, ENUMS(STEM_OUTPUT, 4), OUTPUTS_LEN };
+	enum LightId { NEXT_LIGHT, LOOP_LIGHT, BACK_LIGHT, KEEP_LIGHT, KLOW_LIGHT, KMID_LIGHT, KHIGH_LIGHT, ENUMS(PAD_LIGHT, 8), REV_LIGHT, ENUMS(SMUTE_LIGHT, 4), LIGHTS_LEN };
 	// (SENS, the drum levels, the KICK / SNARE / HAT jacks: 2.0, gone in 2.1; their ids stay so old patches load)
 
 	// ---- settings (right-click)
@@ -173,6 +191,46 @@ struct Kiste : Module {
 	json_t* padJson = nullptr;                  // under wmx: the pads of the patch, to load (worker)
 	LocalIndex local;
 	std::mt19937 rng{std::random_device{}()};
+
+	// ---- the stems (2.3)
+	struct ModelHold { // the model in memory; a separation in its own thread keeps it while it runs
+		std::mutex mx;
+		std::shared_ptr<stems::Models> m;
+	};
+	std::shared_ptr<ModelHold> modelHold = std::make_shared<ModelHold>();
+	struct StemJob {
+		std::shared_ptr<Rec> rec;
+		double from = 0;
+		float sr = 44100.f;
+		std::vector<float> L, R, outL[stems::NUM_STEMS], outR[stems::NUM_STEMS];
+		std::atomic<float> progress{0.f};
+		std::atomic<int> phase{0}; // 1 loading the model, 2 splitting
+		std::atomic<bool> done{false}, cancel{false};
+		bool ok = false;
+		std::string err;
+	};
+	std::shared_ptr<StemJob> stemJob;               // worker
+	std::deque<std::shared_ptr<StemSet>> stemCache; // worker: the last loops split (BACK, the same place again)
+	std::atomic<bool> reqStems{false};
+	std::atomic<int> stemPhase{0};          // display: 0 nothing, 1 loading the model, 2 splitting
+	std::atomic<float> stemProgress{0.f};
+	float stemGain[stems::NUM_STEMS] = {1, 1, 1, 1}; // audio thread (smoothed)
+	float lastStemKey = -1.f;                         // worker: the STEMS knobs as last seen
+	struct Download { // the model's download (a thread of its own)
+		std::atomic<float> progress{0.f};
+		std::atomic<bool> done{false};
+		bool ok = false;
+		std::string err;
+	};
+	std::mutex dlMx;
+	std::shared_ptr<Download> download; // under dlMx
+	static std::string modelDir() { return asset::user("GenraKiste/demucs"); }
+	// stem commands (UI -> worker, under wmx): -1 save all, 0..3 save one
+	std::deque<int> stemCmds;
+	// GENRA CHOP takes the loop from here (right-click › Receive the loop from KISTE)
+	static std::string chopDir() { return asset::user("GenraKiste/to-chop"); }
+	double chopWriteAt = -1; // worker: when to write it next (after a change)
+	std::string chopKey;      // worker: what was written
 
 	// ---- what the display shows (UI thread reads under smx)
 	std::mutex smx;
@@ -245,6 +303,14 @@ struct Kiste : Module {
 		configSwitch(TIME_PARAM, 0.f, 3.f, 0.f, "TEMPO READING", {"AUTO (half or double time if that is nearer the tempo)",
 		                                                          "½ (half time)", "1×", "×2 (double time)"});
 		configSwitch(REV_PARAM, 0.f, 1.f, 0.f, "REVERSE", {"off", "backwards"});
+		for (int k = 0; k < stems::NUM_STEMS; k++) {
+			std::string n = stems::STEM_NAMES[k];
+			configParam(STEM_PARAM + k, 0.f, 1.f, 1.f, n + " (the stem's level; turning it splits the loop if it is not yet)", "%", 0.f, 100.f);
+			configSwitch(SMUTE_PARAM + k, 0.f, 1.f, 0.f, "MUTE " + n + " (right-click: save the stem as WAV)", {"on", "muted"});
+			configInput(SMUTE_INPUT + k, "MUTE " + n + " gate (high: muted)");
+			configOutput(STEM_OUTPUT + k, n + " (stereo: 2 channels; after its level and MUTE, before EQ and COLOR)");
+			paramQuantities[SMUTE_PARAM + k]->randomizeEnabled = false;
+		}
 		configParam(EQLOW_PARAM, 0.f, 1.f, 0.5f, "LOW (left: gone, right: +6 dB)");
 		configParam(EQMID_PARAM, 0.f, 1.f, 0.5f, "MID (left: gone, right: +6 dB)");
 		configParam(EQHIGH_PARAM, 0.f, 1.f, 0.5f, "HIGH (left: gone, right: +6 dB)");
@@ -299,6 +365,8 @@ struct Kiste : Module {
 			worker.join();
 		if (preJob)
 			preJob->cancel = true;
+		if (stemJob)
+			stemJob->cancel = true; // (it ends by itself; it keeps its own copy of the audio and the model)
 		local.halt();
 		alive.clear(); // (the audio thread does not run any more)
 		if (padJson)
@@ -749,8 +817,38 @@ struct Kiste : Module {
 		float mx = *std::max_element(p->wave.begin(), p->wave.end()) + 1e-6f;
 		for (float& v : p->wave)
 			v /= mx;
+		// its stems, if it was split (and their pictures, on the same scale as the whole)
+		p->stems = stemsFor(r, lp, pad);
+		if (p->stems)
+			for (int k = 0; k < stems::NUM_STEMS; k++) {
+				const Audio& b = p->stems->s[k];
+				p->stemWave[k].assign(N, 0.f);
+				for (int i = 0; i < N; i++) {
+					double a = lp.srcAt(16.0 * bars * i / N, 0) - p->stems->from, e = lp.srcAt(16.0 * bars * (i + 1) / N, 0) - p->stems->from;
+					float m = 0;
+					for (long k2 = (long) a; k2 < (long) e; k2 += 4)
+						if (k2 >= 0 && k2 < (long) b.frames())
+							m = std::max(m, std::fabs(b.L[k2]));
+					p->stemWave[k][i] = m / mx;
+				}
+			}
 		stretchFor(p, bpm);
 		return p;
+	}
+
+	/** The stems of a loop, if it was split: on its PAD, or among the last ones split (worker). */
+	std::shared_ptr<StemSet> stemsFor(const std::shared_ptr<Rec>& r, const Loop& lp, int pad) {
+		if (pad >= 0 && pad < NUM_PADS && pads[pad].rec == r && pads[pad].stems)
+			return pads[pad].stems;
+		for (int i = 0; i < NUM_PADS; i++)
+			if (pads[i].rec == r && pads[i].stems)
+				return pads[i].stems;
+		for (auto it = stemCache.rbegin(); it != stemCache.rend(); ++it) {
+			const std::shared_ptr<StemSet>& ss = *it;
+			if (ss->rec.lock() == r && ss->from <= lp.start() + 1 && ss->to() >= lp.end() - 1)
+				return ss;
+		}
+		return nullptr;
 	}
 
 	/** Build again what plays now (the tempo, PITCH, START or SYNC changed). */
@@ -854,8 +952,44 @@ struct Kiste : Module {
 		}
 		pads[i].rec = nr;
 		pads[i].loop = lp;
+		pads[i].stems.reset();
+		removePadStems(i);
+		// the stems come along (in the PAD's own part of the record, as WAVs next to it)
+		if (p->stems) {
+			std::shared_ptr<StemSet> ps = std::make_shared<StemSet>();
+			ps->rec = nr;
+			ps->from = 0;
+			bool ok = true;
+			for (int k = 0; k < stems::NUM_STEMS && ok; k++) {
+				const Audio& b = p->stems->s[k];
+				Audio& o = ps->s[k];
+				o.sr = b.sr;
+				size_t n = (size_t) (s1 - s0);
+				o.L.assign(n, 0.f), o.R.assign(n, 0.f);
+				for (size_t j = 0; j < n; j++) {
+					long q = s0 + (long) j - (long) std::llround(p->stems->from);
+					if (q >= 0 && q < (long) b.frames())
+						o.L[j] = b.L[q], o.R[j] = (b.R.empty() ? b.L : b.R)[q];
+				}
+				ok = writeWav(padStemFile(i, k), o, 0, o.frames(), 32);
+			}
+			if (ok)
+				pads[i].stems = ps;
+		}
 		setPadBits();
-		setStatus(string::f("PAD %d KEPT", i + 1));
+		setStatus(string::f("PAD %d KEPT%s", i + 1, pads[i].stems ? " WITH STEMS" : ""));
+	}
+
+	std::string padStemFile(int i, int k) {
+		std::string d = padDir();
+		return d.empty() ? "" : system::join(d, string::f("pad%d-%s.wav", i + 1, string::lowercase(stems::STEM_NAMES[k]).c_str()));
+	}
+	void removePadStems(int i) {
+		for (int k = 0; k < stems::NUM_STEMS; k++) {
+			std::string f = padStemFile(i, k);
+			if (!f.empty() && system::isFile(f))
+				system::remove(f);
+		}
 	}
 
 	void clearPad(int i) {
@@ -864,6 +998,7 @@ struct Kiste : Module {
 		std::string file = padFile(i);
 		if (!file.empty())
 			system::remove(file);
+		removePadStems(i);
 		pads[i] = Pad();
 		if (curPad == i)
 			curPad = -1, padActive = -1;
@@ -912,6 +1047,15 @@ struct Kiste : Module {
 				continue;
 			pads[i].rec = r;
 			pads[i].loop = lp;
+			// its stems, if they were kept with it
+			std::shared_ptr<StemSet> ps = std::make_shared<StemSet>();
+			ps->rec = r;
+			bool all = true;
+			for (int k = 0; k < stems::NUM_STEMS && all; k++)
+				all = system::isFile(padStemFile(i, k)) && decodeFile(padStemFile(i, k), ps->s[k], err) &&
+				      ps->s[k].frames() == r->audio.frames();
+			if (all)
+				pads[i].stems = ps;
 		}
 		setPadBits();
 	}
@@ -961,9 +1105,11 @@ struct Kiste : Module {
 			// twice round: the second time the filters already know the loop, so its end meets its start
 			for (int pass = 0; pass < 2; pass++)
 				for (size_t k = 0; k < n; k++) {
-					float l = 0, rr = 0;
-					sampleAt(p.get(), k / spb16, spb16, out.sr, st, se, sync == S_FREE ? S_REPITCH : sync, l, rr,
+					float l = 0, rr = 0, xl[stems::NUM_STEMS], xr[stems::NUM_STEMS];
+					Tap t;
+					sampleAt(p.get(), k / spb16, spb16, out.sr, st, se, sync == S_FREE ? S_REPITCH : sync, t,
 					         params[REV_PARAM].getValue() > 0.5f);
+					mixTap(t, l, rr, xl, xr, nullptr);
 					is.process(l, rr, tg);
 					co.process(l, rr, params[FILTER_PARAM].getValue(), params[DRIVE_PARAM].getValue(),
 					           params[CRUSH_PARAM].getValue(), params[PUNCH_PARAM].getValue());
@@ -1002,6 +1148,212 @@ struct Kiste : Module {
 	}
 	std::atomic<int> padPress{0}; // bit i: PAD i pressed (audio thread)
 
+	// ---------------------------------------------------------------- the stems (worker)
+	/** A wish to split (a STEMS knob or MUTE moved, or right-click), the separation running, its result. */
+	void stemStep() {
+		float key = 0.f;
+		for (int k = 0; k < stems::NUM_STEMS; k++)
+			key += params[STEM_PARAM + k].getValue() * (k + 1) * 7.f + params[SMUTE_PARAM + k].getValue() * (k + 3) * 13.f;
+		Play* sp = alive.empty() ? nullptr : alive.back().get();
+		bool moved = lastStemKey >= 0.f && std::fabs(key - lastStemKey) > 1e-4f;
+		lastStemKey = key;
+		if (moved && sp && !sp->stems && !stemJob)
+			reqStems = true;
+		if (reqStems.exchange(false) && sp && !stemJob) {
+			if (sp->stems)
+				setStatus("STEMS ARE THERE");
+			else
+				startStems(sp);
+		}
+		if (stemJob && stemJob->done.load())
+			finishStems();
+		stemPhase = stemJob ? std::max(1, stemJob->phase.load()) : 0;
+		stemProgress = stemJob ? stemJob->progress.load() : 0.f;
+		// saving by right-click
+		std::deque<int> cmds;
+		{
+			std::lock_guard<std::mutex> lk(wmx);
+			cmds.swap(stemCmds);
+		}
+		for (int c : cmds)
+			saveStems(c);
+	}
+
+	void startStems(Play* p) {
+		std::string dir = modelDir();
+		if (!stems::modelPresent(dir)) {
+			setStatus("STEMS: RIGHT-CLICK › STEMS › DOWNLOAD THE MODEL (340 MB)");
+			return;
+		}
+		const Rec& r = *p->rec;
+		double beat = p->loop.length() / (4.0 * p->loop.bars);
+		// the loop with room around it (START moves it by up to a beat; the seams stay clean)
+		long s0 = std::max(0L, (long) std::floor(p->loop.start() - beat * 1.5));
+		long s1 = std::min((long) r.audio.frames(), (long) std::ceil(p->loop.end() + beat * 1.5));
+		if (s1 - s0 < 2048)
+			return;
+		std::shared_ptr<StemJob> j = std::make_shared<StemJob>();
+		j->rec = p->rec;
+		j->from = (double) s0;
+		j->sr = r.audio.sr;
+		j->L.assign(r.audio.L.begin() + s0, r.audio.L.begin() + s1);
+		const std::vector<float>& R = r.audio.R.empty() ? r.audio.L : r.audio.R;
+		j->R.assign(R.begin() + s0, R.begin() + s1);
+		j->phase = 1;
+		std::shared_ptr<ModelHold> hold = modelHold;
+		// (the thread keeps the job and the model; the module may go meanwhile)
+		std::thread([j, hold, dir]() {
+			std::shared_ptr<stems::Models> m;
+			{
+				std::lock_guard<std::mutex> lk(hold->mx);
+				if (!hold->m) {
+					std::string e;
+					hold->m = stems::loadModels(dir, e);
+					if (!hold->m)
+						j->err = e;
+				}
+				m = hold->m;
+			}
+			if (m && !j->cancel.load()) {
+				j->phase = 2;
+				j->ok = stems::separate(*m, j->L, j->R, j->sr, j->outL, j->outR, j->progress, j->cancel, j->err);
+			}
+			j->done = true;
+		}).detach();
+		stemJob = j;
+		setStatus("");
+	}
+
+	void finishStems() {
+		std::shared_ptr<StemJob> j = stemJob;
+		stemJob.reset();
+		if (!j->ok) {
+			setStatus("STEMS: " + (j->err.empty() ? std::string("FAILED") : upperText(j->err)));
+			return;
+		}
+		std::shared_ptr<StemSet> ss = std::make_shared<StemSet>();
+		ss->rec = j->rec;
+		ss->from = j->from;
+		for (int k = 0; k < stems::NUM_STEMS; k++) {
+			ss->s[k].sr = j->sr;
+			ss->s[k].L.swap(j->outL[k]);
+			ss->s[k].R.swap(j->outR[k]);
+		}
+		stemCache.push_back(ss);
+		while (stemCache.size() > 10) // (~30 MB each)
+			stemCache.pop_front();
+		setStatus("STEMS READY");
+		// what plays now: built again, with its stems
+		Play* sp = alive.empty() ? nullptr : alive.back().get();
+		if (sp && sp->rec == j->rec && !sp->stems) {
+			Play* np = rebuild();
+			if (np && curPad < 0)
+				np->find = curFind;
+			handOver(np);
+		}
+	}
+	static std::string upperText(std::string s) {
+		for (char& c : s)
+			c = (char) std::toupper((unsigned char) c);
+		return s;
+	}
+
+	/** The playing loop's stems as WAV in KEEP/Stems (raw: the record's tempo; REVERSE as it plays). which: -1 all. */
+	void saveStems(int which) {
+		Play* p = alive.empty() ? nullptr : alive.back().get();
+		if (!p || !p->stems) {
+			setStatus("NO STEMS YET · TURN A STEMS KNOB TO SPLIT");
+			return;
+		}
+		const Rec& r = *p->rec;
+		std::string dir = system::join(keepDir, "Stems");
+		system::createDirectories(dir);
+		std::string base = safeName((r.meta.artist.empty() ? "" : r.meta.artist + " - ") + r.meta.title);
+		double bpm = p->loop.bpm(r.audio.sr);
+		bool rev = params[REV_PARAM].getValue() > 0.5f;
+		int saved = 0;
+		for (int k = 0; k < stems::NUM_STEMS; k++) {
+			if (which >= 0 && which != k)
+				continue;
+			const Audio& b = p->stems->s[k];
+			long a = std::max(0L, (long) std::llround(p->loop.start() - p->stems->from));
+			long e = std::min((long) b.frames(), (long) std::llround(p->loop.end() - p->stems->from));
+			if (e - a < 64)
+				continue;
+			Audio o;
+			o.sr = b.sr;
+			o.L.assign(b.L.begin() + a, b.L.begin() + e);
+			o.R.assign((b.R.empty() ? b.L : b.R).begin() + a, (b.R.empty() ? b.L : b.R).begin() + e);
+			if (rev)
+				std::reverse(o.L.begin(), o.L.end()), std::reverse(o.R.begin(), o.R.end());
+			std::string path = system::join(dir, base + string::f(" %.0fbpm %s.wav", bpm, string::lowercase(stems::STEM_NAMES[k]).c_str()));
+			if (writeWav(path, o, 0, o.frames(), 24))
+				saved++;
+		}
+		setStatus(saved ? string::f("SAVED %d STEM%s · KEEP › STEMS", saved, saved > 1 ? "S" : "") : "SAVING FAILED");
+	}
+
+	// ---------------------------------------------------------------- the loop for GENRA CHOP (worker)
+	/** Keeps the playing loop ready for GENRA CHOP as WAV (the record's tempo; the stems as mixed; REVERSE as it plays)
+	 *  and a JSON with its name, tempo, key and chords: written a moment after a change. */
+	void chopStep(double now) {
+		Play* p = alive.empty() ? nullptr : alive.back().get();
+		if (!p)
+			return;
+		std::string key = string::f("%p/%d", (void*) p, params[REV_PARAM].getValue() > 0.5f ? 1 : 0);
+		if (p->stems)
+			for (int k = 0; k < stems::NUM_STEMS; k++)
+				key += string::f("/%.2f", stemTarget(k));
+		if (key != chopKey) {
+			chopKey = key;
+			chopWriteAt = now + 0.8;
+		}
+		if (chopWriteAt < 0 || now < chopWriteAt)
+			return;
+		chopWriteAt = -1;
+		const Rec& r = *p->rec;
+		const Audio& a = r.audio;
+		long s0 = std::max(0L, (long) std::llround(p->loop.start())), s1 = std::min((long) a.frames(), (long) std::llround(p->loop.end()));
+		if (s1 - s0 < 256)
+			return;
+		Audio o;
+		o.sr = a.sr;
+		o.L.assign(s1 - s0, 0.f), o.R.assign(s1 - s0, 0.f);
+		for (long i = s0; i < s1; i++) {
+			Tap t;
+			t.clear(p->stems ? stems::NUM_STEMS : 1);
+			tapAt(p, (double) i, 1.f, t);
+			float l, rr, xl[stems::NUM_STEMS], xr[stems::NUM_STEMS];
+			mixTap(t, l, rr, xl, xr, nullptr);
+			o.L[i - s0] = l, o.R[i - s0] = rr;
+		}
+		if (params[REV_PARAM].getValue() > 0.5f)
+			std::reverse(o.L.begin(), o.L.end()), std::reverse(o.R.begin(), o.R.end());
+		std::string dir = chopDir();
+		system::createDirectories(dir);
+		std::string tmp = system::join(dir, "loop.tmp.wav"), wav = system::join(dir, "loop.wav");
+		if (!writeWav(tmp, o, 0, o.frames(), 24))
+			return;
+		system::remove(wav);
+		system::rename(tmp, wav);
+		// what GENRA CHOP may want to know (it finds the key and chords itself, too)
+		json_t* j = json_object();
+		json_object_set_new(j, "artist", json_string(r.meta.artist.c_str()));
+		json_object_set_new(j, "title", json_string(r.meta.title.c_str()));
+		json_object_set_new(j, "bpm", json_real(p->loop.bpm(a.sr)));
+		json_object_set_new(j, "bars", json_integer(p->loop.bars));
+		json_object_set_new(j, "key", json_string(keyName(r.an.key).c_str()));
+		json_object_set_new(j, "stems", json_boolean((bool) p->stems));
+		json_t* ch = json_array();
+		for (int b = 0; b < p->loop.bars; b++) {
+			int rb = (size_t) (4 * b) < p->loop.beatPos.size() ? r.an.barAt(p->loop.beatPos[4 * b] + 64) : -1;
+			json_array_append_new(ch, json_string(rb >= 0 && rb < (int) r.an.barChord.size() ? chordName(r.an.barChord[rb]).c_str() : ""));
+		}
+		json_object_set_new(j, "chords", ch);
+		json_dump_file(j, system::join(dir, "loop.json").c_str(), JSON_INDENT(2));
+		json_decref(j);
+	}
+
 	/** STRETCH / REPITCH with PITCH: render the loop for the tempo playing now, or `bpm` (worker). */
 	void stretchFor(Play* p, float bpm = -1.f) {
 		int sync = (int) params[SYNC_PARAM].getValue();
@@ -1016,12 +1368,25 @@ struct Kiste : Module {
 		                              : sync == S_REPITCH && std::fabs(s) > 0.05f;
 		p->forBpm = bpm, p->forSemis = s, p->forStart = st;
 		p->stretched = Audio();
+		for (int k = 0; k < stems::NUM_STEMS; k++)
+			p->stemStretched[k] = Audio();
 		if (!need)
 			return;
 		double semisAll = s;
 		if (sync == S_REPITCH) // the record player's pitch plus PITCH
 			semisAll += 12.0 * std::log2(nativeLen / outLen);
-		renderStretched(r.audio, p->loop, st, outLen, semisAll, p->stretched);
+		if (p->stems) { // each stem on its own (they are mixed live)
+			Loop ls = p->loop;
+			for (double& v : ls.beatPos)
+				v -= p->stems->from;
+			for (int k = 0; k < stems::NUM_STEMS; k++)
+				if (!renderStretched(p->stems->s[k], ls, st, outLen, semisAll, p->stemStretched[k])) {
+					for (int j = 0; j < stems::NUM_STEMS; j++)
+						p->stemStretched[j] = Audio(); // (then the record player, as without stretching)
+					break;
+				}
+		} else
+			renderStretched(r.audio, p->loop, st, outLen, semisAll, p->stretched);
 	}
 
 	void forget(Play* p) {
@@ -1083,6 +1448,7 @@ struct Kiste : Module {
 				json_decref(pj);
 			}
 			padCommands();
+			stemStep();
 			int find = (int) params[FIND_PARAM].getValue();
 			int bars = barsWanted();
 			// the record of the patch
@@ -1233,6 +1599,7 @@ struct Kiste : Module {
 					handOver(np);
 				}
 			}
+			chopStep(now);
 			// the next record, ready for NEXT (after a failure: again in 20 s)
 			if (cur && !reqNext.load() && !quit) {
 				preloadStep(now);
@@ -1355,6 +1722,70 @@ struct Kiste : Module {
 		}
 		genraBars = gb;
 		wcv.notify_all();
+	}
+
+	/** The stem model's download (UI thread starts it; a thread of its own, the module may go meanwhile). */
+	void startDownload() {
+		std::lock_guard<std::mutex> lk(dlMx);
+		if (download && !download->done.load())
+			return;
+		std::shared_ptr<Download> d = std::make_shared<Download>();
+		download = d;
+		std::string dir = modelDir();
+		std::thread([d, dir]() {
+			system::createDirectories(dir);
+			bool ok = true;
+			for (int i = 0; i < stems::NUM_STEMS && ok; i++) {
+				std::string f = system::join(dir, stems::MODEL_FILES[i]);
+				if (system::isFile(f) && system::getFileSize(f) > 80000000ULL) {
+					d->progress = (i + 1) / (float) stems::NUM_STEMS;
+					continue;
+				}
+				std::string tmp = f + ".part";
+				float cur = 0.f;
+				std::atomic<bool> busy{true};
+				// (the download reports into `cur`; a small watcher passes it on)
+				std::thread watch([&]() {
+					while (busy.load()) {
+						d->progress = (i + std::min(1.f, std::max(0.f, cur))) / (float) stems::NUM_STEMS;
+						std::this_thread::sleep_for(std::chrono::milliseconds(200));
+					}
+				});
+				ok = network::requestDownload(stems::modelUrl(i), tmp, &cur);
+				busy = false;
+				watch.join();
+				if (ok && system::isFile(tmp) && system::getFileSize(tmp) > 80000000ULL) {
+					system::remove(f);
+					system::rename(tmp, f);
+				} else {
+					ok = false;
+					system::remove(tmp);
+				}
+			}
+			d->ok = ok;
+			if (!ok)
+				d->err = "DOWNLOAD FAILED (INTERNET?)";
+			d->progress = ok ? 1.f : d->progress.load();
+			d->done = true;
+		}).detach();
+	}
+	/** What the display says about the stems now ("" nothing). */
+	std::string stemLine() {
+		{
+			std::lock_guard<std::mutex> lk(dlMx);
+			if (download) {
+				if (!download->done.load())
+					return string::f("DOWNLOADING THE STEM MODEL %.0f %%", download->progress.load() * 100.f);
+				if (!download->ok)
+					return "STEM MODEL: " + download->err;
+			}
+		}
+		int ph = stemPhase.load();
+		if (ph == 1)
+			return "STEMS: LOADING THE MODEL …";
+		if (ph == 2)
+			return string::f("STEMS %.0f %%", stemProgress.load() * 100.f);
+		return "";
 	}
 
 	/** A local folder (UI thread): its own index is loaded, a scan only where it stopped or never ran. */
@@ -1493,13 +1924,28 @@ struct Kiste : Module {
 		gateGain += ((heard ? 1.f : 0.f) - gateGain) * (1.f - std::exp(-1.f / (0.003f * sr)));
 		// ---- the loop
 		float outL = 0.f, outR = 0.f;
+		float sL[stems::NUM_STEMS] = {0, 0, 0, 0}, sR[stems::NUM_STEMS] = {0, 0, 0, 0};
+		// the stems' levels, smoothed
+		float sk = 1.f - std::exp(-1.f / (0.005f * sr));
+		for (int k = 0; k < stems::NUM_STEMS; k++) {
+			float tg = stemTarget(k);
+			stemGain[k] += (tg - stemGain[k]) * sk;
+			bool muted = params[SMUTE_PARAM + k].getValue() > 0.5f || inputs[SMUTE_INPUT + k].getVoltage() >= 1.f;
+			lights[SMUTE_LIGHT + k].setBrightness(muted ? 1.f : 0.f);
+		}
 		if (p && run) {
-			renderPlay(p, pos16, sr, outL, outR, true);
+			Tap ta;
+			renderPlay(p, pos16, sr, ta, true);
+			mixTap(ta, outL, outR, sL, sR, stemGain);
 			if (fading && fadeOut > 0.f) {
-				float fl = 0, fr = 0;
-				renderPlay(fading, pos16, sr, fl, fr, false);
+				Tap tb;
+				float fl = 0, fr = 0, fsL[stems::NUM_STEMS], fsR[stems::NUM_STEMS];
+				renderPlay(fading, pos16, sr, tb, false);
+				mixTap(tb, fl, fr, fsL, fsR, stemGain);
 				outL = outL * (1.f - fadeOut) + fl * fadeOut;
 				outR = outR * (1.f - fadeOut) + fr * fadeOut;
+				for (int k = 0; k < stems::NUM_STEMS; k++)
+					sL[k] = sL[k] * (1.f - fadeOut) + fsL[k] * fadeOut, sR[k] = sR[k] * (1.f - fadeOut) + fsR[k] * fadeOut;
 			}
 			int bars = p->loop.bars;
 			double ph = std::fmod(pos16 - retrigOff, 16.0 * bars);
@@ -1544,6 +1990,16 @@ struct Kiste : Module {
 		float gain = lv * lv * 2.f;
 		outputs[L_OUTPUT].setVoltage(clamp(outL * gain * 5.f, -11.f, 11.f));
 		outputs[R_OUTPUT].setVoltage(clamp(outR * gain * 5.f, -11.f, 11.f));
+		// the stems on their own: after level and MUTE, the gate, VEL and LEVEL; before EQ and COLOR
+		for (int k = 0; k < stems::NUM_STEMS; k++) {
+			Output& o = outputs[STEM_OUTPUT + k];
+			if (!o.isConnected())
+				continue;
+			o.setChannels(2);
+			float g5 = gateGain * vel * gain * 5.f;
+			o.setVoltage(clamp(sL[k] * g5, -11.f, 11.f), 0);
+			o.setVoltage(clamp(sR[k] * g5, -11.f, 11.f), 1);
+		}
 		// ---- lights
 		float dt = args.sampleTime;
 		lights[NEXT_LIGHT].setBrightnessSmooth(digging ? 0.5f + 0.5f * std::sin(blink = std::fmod(blink + dt * 12.f, 6.2832f)) : pressed[0], dt);
@@ -1572,8 +2028,48 @@ struct Kiste : Module {
 		// all slots taken (cannot happen at the worker's pace): leak rather than free on the audio thread
 	}
 
+	/** One sample of each source: the record (n = 1), or its four stems (n = 4). */
+	struct Tap {
+		float l[stems::NUM_STEMS], r[stems::NUM_STEMS];
+		int n = 1;
+		void clear(int k) {
+			n = k;
+			for (int i = 0; i < stems::NUM_STEMS; i++)
+				l[i] = r[i] = 0.f;
+		}
+	};
+	/** Adds source k of a Play (the record, or stem k) at the record's position pos, times g. */
+	static void tapAt(const Play* p, double pos, float g, Tap& t) {
+		for (int k = 0; k < t.n; k++) {
+			const Audio& b = p->stems ? p->stems->s[k] : p->rec->audio;
+			double q = p->stems ? pos - p->stems->from : pos;
+			t.l[k] += readAt(b.L, q) * g;
+			t.r[k] += readAt(b.R.empty() ? b.L : b.R, q) * g;
+		}
+	}
+	/** The stem's level now (knob, MUTE, gate). */
+	float stemTarget(int k) {
+		bool muted = params[SMUTE_PARAM + k].getValue() > 0.5f || inputs[SMUTE_INPUT + k].getVoltage() >= 1.f;
+		return muted ? 0.f : params[STEM_PARAM + k].getValue();
+	}
+	/** A Tap mixed: the sum, and each stem after its level (gains: per stem; null: the targets). */
+	void mixTap(const Tap& t, float& L, float& R, float* sL, float* sR, const float* gains) {
+		L = R = 0.f;
+		for (int k = 0; k < stems::NUM_STEMS; k++)
+			sL[k] = sR[k] = 0.f;
+		if (t.n == 1) {
+			L = t.l[0], R = t.r[0];
+			return;
+		}
+		for (int k = 0; k < t.n; k++) {
+			float g = gains ? gains[k] : stemTarget(k);
+			sL[k] = t.l[k] * g, sR[k] = t.r[k] * g;
+			L += sL[k], R += sR[k];
+		}
+	}
+
 	/** One sample of a Play at the position pos16 (in 16ths). `main`: the one that keeps the FREE state. */
-	void renderPlay(Play* p, double pos16, float sr, float& outL, float& outR, bool main) {
+	void renderPlay(Play* p, double pos16, float sr, Tap& t, bool main) {
 		const Rec& r = *p->rec;
 		const Audio& a = r.audio;
 		int bars = p->loop.bars;
@@ -1586,16 +2082,16 @@ struct Kiste : Module {
 		bool rev = params[REV_PARAM].getValue() > 0.5f;
 		if (p->sync == S_FREE) {
 			// the record's own tempo, PITCH changes speed (as a record player); REVERSE: backwards
+			t.clear(p->stems ? stems::NUM_STEMS : 1);
 			double pitchRatio = std::pow(2.0, s / 12.0);
 			double fadeS = std::max(1.0, fadeMs.load() * 0.001 * sr);
-			const std::vector<float>& R = a.R.empty() ? a.L : a.R;
 			double s0 = p->loop.srcAt(0, st), s1 = p->loop.srcAt(len16, st);
 			double& fs = main ? freeSrc : freeSrcFade;
 			if (fs < s0 || fs >= s1)
 				fs = rev ? s1 - 1 : s0;
 			double edge = std::min(fs - s0, s1 - fs) / a.sr * sr;
 			float g = (float) std::min(1.0, edge / fadeS);
-			outL = readAt(a.L, fs) * g, outR = readAt(R, fs) * g;
+			tapAt(p, fs, g, t);
 			fs += (rev ? -1.0 : 1.0) * a.sr / sr * pitchRatio;
 			if (rev && fs < s0)
 				fs = s1 - 1;
@@ -1603,15 +2099,14 @@ struct Kiste : Module {
 		}
 		float bpm = bpmNow.load();
 		double spb16 = bpm > 0.f ? 60.0 / bpm / 4.0 * sr : p->loop.length() / len16 / a.sr * sr; // engine samples per 16th
-		sampleAt(p, ph, spb16, sr, st, s, p->sync, outL, outR, rev);
+		sampleAt(p, ph, spb16, sr, st, s, p->sync, t, rev);
 	}
 
 	/** One sample at the place ph (16ths into the loop), spb16 output samples per 16th: STRETCH, REPITCH, SLICE. Keeps
 	 *  no state, so the WAV export uses it too. */
-	void sampleAt(const Play* p, double ph, double spb16, float sr, float st, float s, int sync, float& outL, float& outR,
-	              bool rev = false) {
+	void sampleAt(const Play* p, double ph, double spb16, float sr, float st, float s, int sync, Tap& t, bool rev = false) {
 		const Audio& a = p->rec->audio;
-		const std::vector<float>& R = a.R.empty() ? a.L : a.R;
+		t.clear(p->stems ? stems::NUM_STEMS : 1);
 		double len16 = 16.0 * p->loop.bars;
 		ph = std::fmod(ph, len16);
 		if (ph < 0)
@@ -1626,44 +2121,41 @@ struct Kiste : Module {
 			double pitchRatio = std::pow(2.0, s / 12.0);
 			int step = (int) ph;
 			double into = (ph - step) * spb16; // output samples since the 16th began
+			float g = (float) std::min(1.0, into / (0.002 * sr)); // a short fade in each 16th
+			float gEnd = (float) std::min(1.0, (spb16 - into) / (0.002 * sr));
+			g = std::min(g, std::max(0.f, gEnd));
+			float gp = into < 0.002 * sr ? 1.f - g : 0.f; // the 16th before rings out under the fade in
+			double src, prevSrc;
 			if (rev) {
 				int n16 = (int) len16;
 				int rs = n16 - 1 - step;
 				double dir = -a.sr / sr * pitchRatio;
-				double src = p->loop.srcAt(rs + 1, st) + into * dir;
-				float g = (float) std::min(1.0, into / (0.002 * sr));
-				float gEnd = (float) std::min(1.0, (spb16 - into) / (0.002 * sr));
-				g = std::min(g, std::max(0.f, gEnd));
+				src = p->loop.srcAt(rs + 1, st) + into * dir;
 				int prs = rs == n16 - 1 ? 0 : rs + 1;
-				double prevSrc = p->loop.srcAt(prs + 1, st) + (into + spb16) * dir;
-				float gp = into < 0.002 * sr ? 1.f - g : 0.f;
-				outL = (readAt(a.L, src) * g + readAt(a.L, prevSrc) * gp) * seam;
-				outR = (readAt(R, src) * g + readAt(R, prevSrc) * gp) * seam;
-				return;
+				prevSrc = p->loop.srcAt(prs + 1, st) + (into + spb16) * dir;
+			} else {
+				src = p->loop.srcAt(step, st) + into * a.sr / sr * pitchRatio;
+				prevSrc = p->loop.srcAt(step == 0 ? len16 - 1 : step - 1, st) + (into + spb16) * a.sr / sr * pitchRatio;
 			}
-			double src = p->loop.srcAt(step, st) + into * a.sr / sr * pitchRatio;
-			float g = (float) std::min(1.0, into / (0.002 * sr)); // a short fade in each 16th
-			float gEnd = (float) std::min(1.0, (spb16 - into) / (0.002 * sr));
-			g = std::min(g, std::max(0.f, gEnd));
-			// the 16th before rings out under the fade in
-			double prevSrc = p->loop.srcAt(step == 0 ? len16 - 1 : step - 1, st) + (into + spb16) * a.sr / sr * pitchRatio;
-			float gp = into < 0.002 * sr ? 1.f - g : 0.f;
-			outL = (readAt(a.L, src) * g + readAt(a.L, prevSrc) * gp) * seam;
-			outR = (readAt(R, src) * g + readAt(R, prevSrc) * gp) * seam;
+			tapAt(p, src, g * seam, t);
+			if (gp > 0.f)
+				tapAt(p, prevSrc, gp * seam, t);
 			return;
 		}
 		// STRETCH, REPITCH: the rendered loop if there is one for this tempo, else the record player
 		if (rev) // the other STRETCH / REPITCH ways: the loop read from its end
 			ph = std::max(0.0, len16 - ph - 1e-6);
-		if (!p->stretched.L.empty()) {
-			const Audio& b = p->stretched;
-			double idx = ph / len16 * b.frames();
-			outL = readAt(b.L, idx) * seam;
-			outR = readAt(b.R.empty() ? b.L : b.R, idx) * seam;
+		bool rendered = p->stems ? !p->stemStretched[0].L.empty() : !p->stretched.L.empty();
+		if (rendered) {
+			for (int k = 0; k < t.n; k++) {
+				const Audio& b = p->stems ? p->stemStretched[k] : p->stretched;
+				double idx = ph / len16 * b.frames();
+				t.l[k] = readAt(b.L, idx) * seam;
+				t.r[k] = readAt(b.R.empty() ? b.L : b.R, idx) * seam;
+			}
 			return;
 		}
-		double src = p->loop.srcAt(ph, st);
-		outL = readAt(a.L, src) * seam, outR = readAt(R, src) * seam;
+		tapAt(p, p->loop.srcAt(ph, st), seam, t);
 	}
 	double freeSrcFade = -1;
 };
@@ -1765,7 +2257,31 @@ struct Display : Widget {
 		// ---- the loop: its wave, the bars with their chords, the play line
 		float ly = y0 + oh + 5, lh = h - oh - 5 - lineH - 1;
 		bool rev = module && module->params[Kiste::REV_PARAM].getValue() > 0.5f;
-		if (p && !p->wave.empty()) {
+		if (p && !p->wave.empty() && p->stems) {
+			// the stems: a lane each, a muted one faint
+			static const NVGcolor SC[stems::NUM_STEMS] = {nvgRGB(0x9b, 0x7c, 0xe8), nvgRGB(0x6c, 0xc4, 0x6c), nvgRGB(0xe8, 0x7c, 0xa8),
+			                                              nvgRGB(0x2e, 0xc4, 0xb6)};
+			float lane = (lh - 4.f) / stems::NUM_STEMS;
+			float lx = px0 + mm2px(7.f), lw = pw - mm2px(7.f);
+			for (int k = 0; k < stems::NUM_STEMS; k++) {
+				const std::vector<float>& wv = p->stemWave[k];
+				int n = (int) wv.size();
+				float cy = ly + 4.f + lane * (k + 0.5f);
+				float g = module ? module->stemTarget(k) : 1.f;
+				NVGcolor c = SC[k];
+				c.a = g > 0.f ? 0.4f + 0.55f * std::min(1.f, g) : 0.18f;
+				nvgBeginPath(vg);
+				for (int i = 0; i < n; i++) {
+					float x = lx + lw * i / n, a = wv[rev ? n - 1 - i : i] * lane * 0.48f;
+					nvgMoveTo(vg, x, cy - a);
+					nvgLineTo(vg, x, cy + a);
+				}
+				nvgStrokeColor(vg, c);
+				nvgStrokeWidth(vg, 0.8f);
+				nvgStroke(vg);
+				gui::text(vg, font, px0, cy + 1.6f, stems::STEM_NAMES[k], 4.4f, c, NVG_ALIGN_LEFT, 0.2f);
+			}
+		} else if (p && !p->wave.empty()) {
 			int n = (int) p->wave.size();
 			float cy = ly + lh / 2 + 2.f;
 			nvgBeginPath(vg);
@@ -1777,6 +2293,8 @@ struct Display : Widget {
 			nvgStrokeColor(vg, ACC);
 			nvgStrokeWidth(vg, 0.9f);
 			nvgStroke(vg);
+		}
+		if (p && !p->wave.empty()) {
 			// the bars and their chords (the record's bars the loop starts in)
 			int bars = p->loop.bars;
 			const Analysis& an = rec->an;
@@ -1797,7 +2315,7 @@ struct Display : Widget {
 					if (rb >= 0 && rb < (int) an.barChord.size()) {
 						std::string c = chordName(an.barChord[rb]);
 						if (!c.empty())
-							gui::text(vg, font, x + 2.f, ly + 5.f, c, 5.4f, gui::TXT, NVG_ALIGN_LEFT, 0.3f);
+							gui::text(vg, font, (p->stems && b == 0) ? px0 + mm2px(7.f) : x + 2.f, ly + 5.f, c, 5.4f, gui::TXT, NVG_ALIGN_LEFT, 0.3f);
 					}
 				}
 			}
@@ -1837,10 +2355,15 @@ struct Display : Widget {
 			}
 			if (rev)
 				line += " · REVERSE";
+			if (p && p->stems)
+				line += " · STEMS";
 			if (!st.empty())
 				line = st;
 			else if (module->preloadReady.load())
 				line += " · NEXT READY";
+			std::string sl = module->stemLine();
+			if (!sl.empty())
+				line = sl;
 			if (module->local.scanning.load())
 				line = string::f("SCANNING … %d FILES", module->local.count.load()) + (st.empty() ? "" : " · " + st);
 		} else
@@ -2098,6 +2621,29 @@ struct PadButton : VCVLightBezel<gui::AccentLight<0x2e, 0xc4, 0xb6>> {
 template <int R, int G, int B>
 using Latch = VCVLightBezelLatch<gui::AccentLight<R, G, B>>;
 
+/** A stem's MUTE; right-click: save the stem as WAV. */
+struct StemMute : VCVLightBezelLatch<gui::AccentLight<0x2e, 0xc4, 0xb6>> {
+	Kiste* kiste = nullptr;
+	int stem = 0;
+	void appendContextMenu(Menu* menu) override {
+		Kiste* m = kiste;
+		if (!m)
+			return;
+		int k = stem;
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuItem(string::f("Save %s as WAV (KEEP › Stems)", stems::STEM_NAMES[k]), "", [=]() {
+			std::lock_guard<std::mutex> lk(m->wmx);
+			m->stemCmds.push_back(k);
+			m->wcv.notify_all();
+		}));
+		menu->addChild(createMenuItem("Save all four stems as WAV", "", [=]() {
+			std::lock_guard<std::mutex> lk(m->wmx);
+			m->stemCmds.push_back(-1);
+			m->wcv.notify_all();
+		}));
+	}
+};
+
 struct KisteWidget : ModuleWidget {
 	KisteWidget(Kiste* module) {
 		setModule(module);
@@ -2158,6 +2704,15 @@ struct KisteWidget : ModuleWidget {
 		addParam(createParamCentered<GSmallKnob>(P(L::DRIVE), module, Kiste::DRIVE_PARAM));
 		addParam(createParamCentered<GSmallKnob>(P(L::CRUSH), module, Kiste::CRUSH_PARAM));
 		addParam(createParamCentered<GSmallKnob>(P(L::PUNCH), module, Kiste::PUNCH_PARAM));
+		const float* stemKnob[4] = {L::SDR, L::SBS, L::SVO, L::SOT};
+		const float* stemMute[4] = {L::MDR, L::MBS, L::MVO, L::MOT};
+		for (int k = 0; k < stems::NUM_STEMS; k++) {
+			addParam(createParamCentered<GKnob>(P(stemKnob[k]), module, Kiste::STEM_PARAM + k));
+			StemMute* b = createLightParamCentered<StemMute>(P(stemMute[k]), module, Kiste::SMUTE_PARAM + k, Kiste::SMUTE_LIGHT + k);
+			b->kiste = module;
+			b->stem = k;
+			addParam(b);
+		}
 		addParam(createParamCentered<GKnob>(P(L::EQLOW), module, Kiste::EQLOW_PARAM));
 		addParam(createParamCentered<GKnob>(P(L::EQMID), module, Kiste::EQMID_PARAM));
 		addParam(createParamCentered<GKnob>(P(L::EQHIGH), module, Kiste::EQHIGH_PARAM));
@@ -2176,11 +2731,16 @@ struct KisteWidget : ModuleWidget {
 		    {L::KLOW_IN, Kiste::KLOW_INPUT},    {L::KMID_IN, Kiste::KMID_INPUT}, {L::KHIGH_IN, Kiste::KHIGH_INPUT},
 		    {L::PI1, Kiste::PAD_INPUT + 0},     {L::PI2, Kiste::PAD_INPUT + 1}, {L::PI3, Kiste::PAD_INPUT + 2},
 		    {L::PI4, Kiste::PAD_INPUT + 3},     {L::PI5, Kiste::PAD_INPUT + 4}, {L::PI6, Kiste::PAD_INPUT + 5},
-		    {L::PI7, Kiste::PAD_INPUT + 6},     {L::PI8, Kiste::PAD_INPUT + 7}, {L::POS_IN, Kiste::POS_INPUT}};
+		    {L::PI7, Kiste::PAD_INPUT + 6},     {L::PI8, Kiste::PAD_INPUT + 7}, {L::POS_IN, Kiste::POS_INPUT},
+		    {L::MDR_IN, Kiste::SMUTE_INPUT + 0}, {L::MBS_IN, Kiste::SMUTE_INPUT + 1}, {L::MVO_IN, Kiste::SMUTE_INPUT + 2},
+		    {L::MOT_IN, Kiste::SMUTE_INPUT + 3}};
 		for (const auto& in : ins)
 			addInput(createInputCentered<PJ301MPort>(P(in.first), module, in.second));
 		addOutput(createOutputCentered<PJ301MPort>(P(L::OUT_L), module, Kiste::L_OUTPUT));
 		addOutput(createOutputCentered<PJ301MPort>(P(L::OUT_R), module, Kiste::R_OUTPUT));
+		const float* stemOut[4] = {L::O_DR, L::O_BS, L::O_VO, L::O_OT};
+		for (int k = 0; k < stems::NUM_STEMS; k++)
+			addOutput(createOutputCentered<PJ301MPort>(P(stemOut[k]), module, Kiste::STEM_OUTPUT + k));
 	}
 
 	void tabs(const float* f, int id, std::vector<std::string> names, Kiste* module) {
@@ -2269,6 +2829,28 @@ struct KisteWidget : ModuleWidget {
 			system::createDirectories(m->keepDir);
 			system::openDirectory(m->keepDir);
 		}));
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("STEMS (Demucs v4, fine-tuned)"));
+		bool have = stems::modelPresent(Kiste::modelDir());
+		if (!have)
+			menu->addChild(createMenuItem("Download the stem model (340 MB, once)", "", [=]() { m->startDownload(); }));
+		else {
+			menu->addChild(createMenuItem("Split this loop now", m->stemPhase.load() ? "running …" : "", [=]() {
+				m->reqStems = true;
+				m->wcv.notify_all();
+			}));
+			menu->addChild(createMenuItem("Save all four stems as WAV (KEEP › Stems)", "", [=]() {
+				std::lock_guard<std::mutex> lk(m->wmx);
+				m->stemCmds.push_back(-1);
+				m->wcv.notify_all();
+			}));
+		}
+		menu->addChild(createMenuLabel(have ? "The model is there; turning a STEMS knob or MUTE splits the loop"
+		                                    : "Then turning a STEMS knob or MUTE splits the loop playing"));
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("GENRA CHOP"));
+		menu->addChild(createMenuLabel("The loop playing is ready for GENRA CHOP:"));
+		menu->addChild(createMenuLabel("there right-click › Receive the loop from KISTE"));
 		menu->addChild(new MenuSeparator);
 		menu->addChild(createMenuLabel("PADS"));
 		menu->addChild(createSubmenuItem("Clear all pads", "", [=](Menu* sub) {
