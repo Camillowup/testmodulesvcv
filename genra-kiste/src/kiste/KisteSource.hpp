@@ -72,6 +72,11 @@ struct LocalIndex {
 
 /** Genre and decade from a path (folder and file names). */
 void classify(const std::string& path, int8_t& genre, int8_t& decade);
+/** The same, but an MP3's tags win (ID3). */
+void classifyFile(const std::string& path, int8_t& genre, int8_t& decade);
+/** The genre a text names (a tag, an archive subject); 0: none. */
+int genreOfText(const std::string& text);
+int decadeOfYear(int year);
 /** Artist and title from a file name "Artist - Title". */
 void splitName(const std::string& path, std::string& artist, std::string& title);
 bool isAudioFile(const std::string& path);

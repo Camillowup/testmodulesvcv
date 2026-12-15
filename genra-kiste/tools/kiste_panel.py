@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The panel of KISTE (the crate digger, GENRA Test) in the GENRA look (tools/gpanel.py). Approved sketch:
-Project-2501/entwuerfe/kiste/kiste_entwurf6.png (compact, 29 HP).
+Project-2501/entwuerfe/kiste/kiste_entwurf7.png (2.1: PADS, COLOR, FIND and SYNC as tabs, 39 HP).
 
 Usage:  kiste_panel.py real           -> res/Kiste.svg (text as paths) + src/kiste/KisteLayout.hpp (mm)
         kiste_panel.py preview OUT.png
@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gpanel  # noqa: E402
+from gpanel import TXT, DIM  # noqa: E402,F401
 
 ACC = "#2ec4b6"
 SPEC = dict(
@@ -17,25 +18,71 @@ SPEC = dict(
     rows=[
         [dict(title="DIG", cols=[[("button", "NEXT", "NEXT")], [("button", "LOOP", "LOOP")], [("button", "BACK", "BACK")],
                                  [("button", "KEEP", "KEEP")]],
-              lamps=[("FIND", "FIND", ["GROOVE", "BREAK", "MUSIC", "ANY"])]),
+              field=("FIND", "", "")),
          dict(title="SEARCH", fieldw=27, fields=[[("GENRE", "SOUL", "GENRE"), ("DECADE", "1970S", "DECADE")],
                                                  [("BARS", "FOLLOW", "BARS"), ("SOURCE", "BOTH", "SOURCE")]],
               cols=[[("small", "RARE", "RARE")]])],
-        [dict(title="DRUMS", cols=[[("small", "SENS", "SENS"), ("small", "LSNARE", "SNARE")],
-                                   [("small", "LKICK", "KICK"), ("small", "LHAT", "HAT")]]),
+        [dict(title="PADS", cols=[[("button", "PAD1", "1"), ("button", "PAD5", "5")],
+                                  [("button", "PAD2", "2"), ("button", "PAD6", "6")],
+                                  [("button", "PAD3", "3"), ("button", "PAD7", "7")],
+                                  [("button", "PAD4", "4"), ("button", "PAD8", "8")]]),
          dict(title="EQ", cols=[[("knob", "EQLOW", "LOW"), ("button", "KLOW", "KILL")],
                                 [("knob", "EQMID", "MID"), ("button", "KMID", "KILL")],
                                 [("knob", "EQHIGH", "HIGH"), ("button", "KHIGH", "KILL")]]),
+         dict(title="COLOR", cols=[[("small", "FILTER", "FILTER"), ("small", "CRUSH", "CRUSH")],
+                                   [("small", "DRIVE", "DRIVE"), ("small", "PUNCH", "PUNCH")]]),
          dict(title="TEMPO · PLAY", cols=[[("knob", "PITCH", "PITCH")], [("small", "START", "START")], [("small", "DUST", "VINYL")],
                                           [("small", "LEVEL", "LEVEL")]],
-              lamps=[("SYNC", "SYNC", ["STRETCH", "REPITCH", "SLICE", "FREE"])])],
+              field=("SYNC", "", ""))],
     ],
     strip=[("GATE", "GATE"), ("VEL", "VEL")], sync=[("CLOCK", "CLOCK"), ("RESET", "RESET"), ("RETRIG", "RETRIG")],
     cvs=[[("NEXT_IN", "NEXT"), ("LOOP_IN", "LOOP"), ("START_IN", "START"), ("PITCH_IN", "PITCH")],
-         [("IN_KICK", "KICK"), ("IN_SNARE", "SNARE"), ("IN_HAT", "HAT")],
-         [("KLOW_IN", "K LOW"), ("KMID_IN", "K MID"), ("KHIGH_IN", "K HIGH")]],
-    outs=[("G_KICK", "KICK"), ("G_SNARE", "SNARE"), ("G_HAT", "HAT"), ("OUT_L", "L"), ("OUT_R", "R")])
+         [("KLOW_IN", "K LOW"), ("KMID_IN", "K MID"), ("KHIGH_IN", "K HIGH")],
+         [("PI1", "PAD 1"), ("PI2", "PAD 2"), ("PI3", "PAD 3"), ("PI4", "PAD 4")],
+         [("PI5", "PAD 5"), ("PI6", "PAD 6"), ("PI7", "PAD 7"), ("PI8", "PAD 8")]],
+    nosplit=True, outs=[("OUT_L", "L"), ("OUT_R", "R")])
 
+# the jacks: PAD 1-4 above PAD 5-8, both at the start of their row
+_jack_rows = gpanel.jack_rows
+
+
+def _rows(spec, W):
+    pads1 = ("cv", spec["cvs"][2])
+    pads2 = ("cv", spec["cvs"][3])
+    return [[pads1, ("strip", spec["strip"]), ("sync", spec["sync"]), ("cv", spec["cvs"][0])],
+            [pads2, ("cv", spec["cvs"][1]), ("out", spec["outs"])]]
+
+
+gpanel.jack_rows = _rows
+
+
+def _draw_jacks(p, rows, W):
+    """As gpanel.draw_jacks, but both rows start where the bottom one must (clear of the screws), so PAD 5-8 sit
+    right under PAD 1-4."""
+    g = gpanel
+    n = len(rows)
+    top = g.H - 0.7 - n * 11.9
+    p.e(f'<rect x="3" y="{top:.2f}" width="{W - 6:.2f}" height="{n * 11.9 + 0.2:.2f}" rx="1.2" fill="{g.PLATE}"/>')
+    for ri, r in enumerate(rows):
+        y = top + 4.8 + ri * 11.9
+        last = ri == n - 1
+        x = 11.5
+        right = W - 11.5 if last else W - 6
+        for gi, (kind, items) in enumerate(r):
+            if kind == "out":
+                x = max(x, right - len(items) * 11.0)
+                for i, (name, lb) in enumerate(items):
+                    p.jack(name, x + 5.5 + i * 11.0, y, lb, True)
+                x += len(items) * 11.0 + 2.3
+            else:
+                line = g.mix(p.acc, g.TRAY, 0.35) if kind == "strip" else (g.SYNC_LINE if kind == "sync" else None)
+                p.tray(x, y, len(items), line)
+                for i, (name, lb) in enumerate(items):
+                    p.jack(name, x + g.SLOT / 2 + i * g.SLOT, y, lb)
+                x += len(items) * g.SLOT + 2.3
+
+
+gpanel.draw_jacks = _draw_jacks
 
 # RARE sits right in SEARCH; on the left the turning record (the module draws it: area RECORD)
 SHIFT = 15.0

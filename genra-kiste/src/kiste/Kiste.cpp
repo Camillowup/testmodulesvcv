@@ -4,13 +4,16 @@
 // 1, 2 or 4 bars (FIND: GROOVE / BREAK / MUSIC / ANY; LOOP: the next place in the same record) and plays it in time:
 // following GENRA CHOP / TECHNO (right-click › Follow GENRA: tempo, BARS, start/stop), else the CLOCK input (16ths),
 // else at the record's own tempo. SYNC: STRETCH / REPITCH / SLICE / FREE. The record's KICK / SNARE / HAT as triggers
-// out and as one-shots in, the DJ isolator with kills, VINYL. Approved sketch: Project-2501/entwuerfe/kiste (Entwurf 6).
+// out and as one-shots in (2.0; gone in 2.1), the DJ isolator with kills, VINYL. 2.1: 8 PADS keep loops (in the patch;
+// right-click: save again, clear, the loop as WAV raw or as heard), COLOR (FILTER, DRIVE, CRUSH, PUNCH), MP3 tags,
+// FIND and SYNC as tabs. Approved sketch: Project-2501/entwuerfe/kiste (Entwurf 7c).
 #include "../../genra/core/Family.hpp"
 #include "../../genra/Follow.hpp"
 #include "../../genra/ui/GenraUI.hpp"
 #include "../../genra/ui/Look.hpp"
 #include "KisteDsp.hpp"
 #include "KisteSource.hpp"
+#include "KisteTags.hpp"
 #include "KisteLayout.hpp"
 #include <osdialog.h>
 #include <atomic>
@@ -64,8 +67,7 @@ struct Rec {
 struct Play {
 	std::shared_ptr<Rec> rec;
 	Loop loop;
-	Hits hits;
-	OneShot shots[NUM_DRUMS];
+	int pad = -1;           // a PAD's loop (its record is the part kept on the pad)
 	Audio stretched;        // STRETCH (and REPITCH with PITCH): the loop at the tempo `forBpm`, transposed `forSemis`
 	float forBpm = 0.f, forSemis = 0.f, forStart = 0.f;
 	int find = 0, placeIdx = 0, placeCount = 0;
@@ -77,7 +79,16 @@ struct Play {
 struct Step {
 	std::shared_ptr<Rec> rec;
 	int find, bars, placeIdx;
+	int pad;   // -1: a place in a record
+	Loop loop; // a PAD's loop
 };
+
+/** A loop kept on a PAD: the part of the record around it (one beat more on each side, for START) and its beats. */
+struct Pad {
+	std::shared_ptr<Rec> rec;
+	Loop loop;
+};
+static const int NUM_PADS = 8;
 
 struct Kiste : Module {
 	enum ParamId {
@@ -90,6 +101,8 @@ struct Kiste : Module {
 		KLOW_PARAM, KMID_PARAM, KHIGH_PARAM,
 		PITCH_PARAM, START_PARAM, DUST_PARAM, LEVEL_PARAM,
 		SYNC_PARAM,
+		ENUMS(PAD_PARAM, 8),
+		FILTER_PARAM, DRIVE_PARAM, CRUSH_PARAM, PUNCH_PARAM,
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -97,10 +110,12 @@ struct Kiste : Module {
 		NEXT_INPUT, LOOP_INPUT, START_INPUT, PITCH_INPUT,
 		KICK_INPUT, SNARE_INPUT, HAT_INPUT,
 		KLOW_INPUT, KMID_INPUT, KHIGH_INPUT,
+		ENUMS(PAD_INPUT, 8),
 		INPUTS_LEN
 	};
 	enum OutputId { KICK_OUTPUT, SNARE_OUTPUT, HAT_OUTPUT, L_OUTPUT, R_OUTPUT, OUTPUTS_LEN };
-	enum LightId { NEXT_LIGHT, LOOP_LIGHT, BACK_LIGHT, KEEP_LIGHT, KLOW_LIGHT, KMID_LIGHT, KHIGH_LIGHT, LIGHTS_LEN };
+	enum LightId { NEXT_LIGHT, LOOP_LIGHT, BACK_LIGHT, KEEP_LIGHT, KLOW_LIGHT, KMID_LIGHT, KHIGH_LIGHT, ENUMS(PAD_LIGHT, 8), LIGHTS_LEN };
+	// (SENS, the drum levels, the KICK / SNARE / HAT jacks: 2.0, gone in 2.1; their ids stay so old patches load)
 
 	// ---- settings (right-click)
 	bool followOn = true;
@@ -124,7 +139,15 @@ struct Kiste : Module {
 	std::shared_ptr<Rec> cur, preload; // worker
 	std::deque<Step> history;           // worker
 	int curFind = 0, curBars = 0, curPlace = 0; // worker: what the current Play was built for
-	std::atomic<float> sensUsed{0.5f};
+	int curPad = -1;                            // worker: a PAD plays (its loop, not a place)
+	Pad pads[NUM_PADS];                         // worker
+	std::atomic<int> padFull{0};                // bit i: PAD i holds a loop (lights, menus)
+	std::atomic<int> padActive{-1};             // the PAD playing
+	std::string padTitle[NUM_PADS];             // under smx (the menu shows what is on a pad)
+	// PAD commands from the audio and UI threads (under wmx): what, which
+	enum PadCmd { PC_PRESS, PC_SAVE, PC_CLEAR, PC_RAW, PC_FX };
+	std::deque<std::pair<int, int>> padCmds;
+	json_t* padJson = nullptr;                  // under wmx: the pads of the patch, to load (worker)
 	LocalIndex local;
 	std::mt19937 rng{std::random_device{}()};
 
@@ -147,8 +170,7 @@ struct Kiste : Module {
 	std::atomic<int> placeNow{0};
 
 	// ---- the audio thread
-	dsp::SchmittTrigger btn[4], btnIn[2], clockT, resetT, retrigT, drumT[3];
-	dsp::PulseGenerator outPulse[3];
+	dsp::SchmittTrigger btn[4], btnIn[2], clockT, resetT, retrigT, padBtn[NUM_PADS], padIn[NUM_PADS];
 	int clockCount = -1;
 	double sinceClock = 1e9, clockPeriod = 0;
 	double freePos = 0;   // 16ths, running without a clock
@@ -163,6 +185,7 @@ struct Kiste : Module {
 	std::atomic<bool> running{false};
 	std::atomic<float> speedNow{1.f}; // the record's speed (display: the platter)
 	Isolator iso;
+	Color color;
 	Vinyl vinyl;
 	// SLICE: two voices for the crossfade at each 16th
 	double sliceA = -1, sliceB = -1;
@@ -184,10 +207,14 @@ struct Kiste : Module {
 		configSwitch(BARS_PARAM, 0.f, 3.f, 0.f, "BARS", {"FOLLOW (GENRA's BARS; 2 without GENRA)", "1 bar", "2 bars", "4 bars"});
 		configSwitch(SOURCE_PARAM, 0.f, 2.f, 0.f, "SOURCE", {"ARCHIVE (Internet Archive)", "LOCAL (your music folder)", "BOTH"});
 		configParam(RARE_PARAM, 0.f, 1.f, 0.3f, "RARE (0: well known, 1: the deep end)", "%", 0.f, 100.f);
-		configParam(SENS_PARAM, 0.f, 1.f, 0.5f, "SENS (drum detection)", "%", 0.f, 100.f);
-		configParam(LKICK_PARAM, 0.f, 1.f, 0.8f, "KICK one-shot level", "%", 0.f, 100.f);
-		configParam(LSNARE_PARAM, 0.f, 1.f, 0.8f, "SNARE one-shot level", "%", 0.f, 100.f);
-		configParam(LHAT_PARAM, 0.f, 1.f, 0.8f, "HAT one-shot level", "%", 0.f, 100.f);
+		for (int i : {SENS_PARAM, LKICK_PARAM, LSNARE_PARAM, LHAT_PARAM}) // 2.0, not used any more
+			configParam(i, 0.f, 1.f, 0.5f, "(not used)");
+		for (int i = 0; i < NUM_PADS; i++)
+			configButton(PAD_PARAM + i, string::f("PAD %d (empty: keep the loop playing; full: play it; right-click: more)", i + 1));
+		configParam(FILTER_PARAM, 0.f, 1.f, 0.5f, "FILTER (left: low pass, right: high pass, middle: off)");
+		configParam(DRIVE_PARAM, 0.f, 1.f, 0.f, "DRIVE (tape saturation)", "%", 0.f, 100.f);
+		configParam(CRUSH_PARAM, 0.f, 1.f, 0.f, "CRUSH (old samplers: MPC60 … SP-1200 … broken)", "%", 0.f, 100.f);
+		configParam(PUNCH_PARAM, 0.f, 1.f, 0.f, "PUNCH (compressor)", "%", 0.f, 100.f);
 		configParam(EQLOW_PARAM, 0.f, 1.f, 0.5f, "LOW (left: gone, right: +6 dB)");
 		configParam(EQMID_PARAM, 0.f, 1.f, 0.5f, "MID (left: gone, right: +6 dB)");
 		configParam(EQHIGH_PARAM, 0.f, 1.f, 0.5f, "HIGH (left: gone, right: +6 dB)");
@@ -214,15 +241,15 @@ struct Kiste : Module {
 		configInput(LOOP_INPUT, "LOOP trigger");
 		configInput(START_INPUT, "START CV (±5 V: ±1 beat)");
 		configInput(PITCH_INPUT, "PITCH CV (1 V/oct)");
-		configInput(KICK_INPUT, "Plays the record's KICK");
-		configInput(SNARE_INPUT, "Plays the record's SNARE");
-		configInput(HAT_INPUT, "Plays the record's HAT");
+		for (int i : {KICK_INPUT, SNARE_INPUT, HAT_INPUT})
+			configInput(i, "(not used)");
+		for (int i = 0; i < NUM_PADS; i++)
+			configInput(PAD_INPUT + i, string::f("PAD %d trigger (plays it, if it is full)", i + 1));
 		configInput(KLOW_INPUT, "KILL LOW gate");
 		configInput(KMID_INPUT, "KILL MID gate");
 		configInput(KHIGH_INPUT, "KILL HIGH gate");
-		configOutput(KICK_OUTPUT, "KICK trigger (the record's kicks)");
-		configOutput(SNARE_OUTPUT, "SNARE trigger (the record's snares)");
-		configOutput(HAT_OUTPUT, "HAT trigger (the record's hats)");
+		for (int i : {KICK_OUTPUT, SNARE_OUTPUT, HAT_OUTPUT})
+			configOutput(i, "(not used)");
 		configOutput(L_OUTPUT, "Left");
 		configOutput(R_OUTPUT, "Right");
 		for (auto& r : retired)
@@ -242,6 +269,10 @@ struct Kiste : Module {
 			preJob->cancel = true;
 		local.halt();
 		alive.clear(); // (the audio thread does not run any more)
+		if (padJson)
+			json_decref(padJson);
+		if (padsState)
+			json_decref(padsState);
 	}
 
 	void onRemove(const RemoveEvent& e) override { follow::gone(this); }
@@ -286,6 +317,8 @@ struct Kiste : Module {
 		json_object_set_new(r, "retrig", json_integer(retrigQuant.load()));
 		json_object_set_new(r, "preset", json_integer(presetIdx));
 		std::lock_guard<std::mutex> lk(smx);
+		if (padsState)
+			json_object_set(r, "pads", padsState);
 		if (shownRec) {
 			const Meta& m = shownRec->meta;
 			json_object_set_new(r, "file", json_string(m.file.c_str()));
@@ -309,6 +342,14 @@ struct Kiste : Module {
 			retrigQuant = (int) json_integer_value(v);
 		if ((v = json_object_get(r, "preset")))
 			presetIdx = clamp((int) json_integer_value(v), 0, NUM_PRESETS - 1);
+		// the PADS of the patch (their audio is in the patch's own folder)
+		if (json_t* pj = json_object_get(r, "pads")) {
+			std::lock_guard<std::mutex> lk(wmx);
+			if (padJson)
+				json_decref(padJson);
+			padJson = json_deep_copy(pj);
+			wcv.notify_all();
+		}
 		// the record of the patch: loaded again if it is still there
 		auto str = [&](const char* k) {
 			json_t* s = json_object_get(r, k);
@@ -325,6 +366,7 @@ struct Kiste : Module {
 	}
 	Meta restore;
 	int restorePlace = 0;
+	json_t* padsState = nullptr; // under smx: what dataToJson writes about the PADS (the worker keeps it up to date)
 
 	// ---------------------------------------------------------------- what the knobs say (any thread)
 	int barsWanted() {
@@ -420,9 +462,20 @@ struct Kiste : Module {
 		m.source = "LOCAL";
 		splitName(path, m.artist, m.title);
 		int8_t g, d;
-		classify(path, g, d);
+		classifyFile(path, g, d);
 		m.genre = g ? GENRE_NAMES[(int) g] : "";
 		m.year = d ? decadeName(d) : "";
+		Tags t; // an MP3's own tags win
+		if (readTags(path, t)) {
+			if (!t.artist.empty())
+				m.artist = t.artist;
+			if (!t.title.empty())
+				m.title = t.title;
+			if (t.year)
+				m.year = std::to_string(t.year);
+			if (!t.genre.empty() && !genreOfText(t.genre))
+				m.genre = t.genre; // a genre the filter does not know: shown as it is
+		}
 		return true;
 	}
 
@@ -540,25 +593,27 @@ struct Kiste : Module {
 		if (pl.empty())
 			return nullptr;
 		idx = ((idx % (int) pl.size()) + (int) pl.size()) % (int) pl.size();
+		Loop lp;
+		if (!makeLoop(r->an, pl[idx].beat, bars, lp))
+			return nullptr;
+		Play* p = buildFrom(r, lp, -1);
+		p->find = find, p->placeIdx = idx, p->placeCount = (int) pl.size();
+		return p;
+	}
+
+	/** What plays, from a record and a loop in it (a place, or a PAD's loop). */
+	Play* buildFrom(const std::shared_ptr<Rec>& r, const Loop& lp, int pad, float bpm = -1.f) {
 		Play* p = new Play;
 		p->rec = r;
-		if (!makeLoop(r->an, pl[idx].beat, bars, p->loop)) {
-			delete p;
-			return nullptr;
-		}
-		p->find = find, p->placeIdx = idx, p->placeCount = (int) pl.size();
-		float sens = params[SENS_PARAM].getValue();
-		sensUsed = sens;
-		findHits(r->an, pl[idx].beat, bars, sens, p->hits);
-		for (int d = 0; d < NUM_DRUMS; d++) {
-			cutOneShot(r->audio, p->hits.best[d], d, p->shots[d].L, p->shots[d].R);
-			p->shots[d].srcSr = r->audio.sr;
-		}
+		p->loop = lp;
+		p->pad = pad;
+		p->placeCount = 1;
 		// the loop's picture
 		const int N = 160;
+		int bars = lp.bars;
 		p->wave.assign(N, 0.f);
 		for (int i = 0; i < N; i++) {
-			double a = p->loop.srcAt(16.0 * bars * i / N, 0), b = p->loop.srcAt(16.0 * bars * (i + 1) / N, 0);
+			double a = lp.srcAt(16.0 * bars * i / N, 0), b = lp.srcAt(16.0 * bars * (i + 1) / N, 0);
 			float m = 0;
 			for (long k = (long) a; k < (long) b; k += 4)
 				if (k >= 0 && k < (long) r->audio.frames())
@@ -568,16 +623,243 @@ struct Kiste : Module {
 		float mx = *std::max_element(p->wave.begin(), p->wave.end()) + 1e-6f;
 		for (float& v : p->wave)
 			v /= mx;
-		stretchFor(p);
+		stretchFor(p, bpm);
 		return p;
 	}
 
-	/** STRETCH / REPITCH with PITCH: render the loop for the tempo playing now (worker). */
-	void stretchFor(Play* p) {
+	/** Build again what plays now (the tempo, PITCH, START or SYNC changed). */
+	Play* rebuild() {
+		if (!cur)
+			return nullptr;
+		if (curPad >= 0 && pads[curPad].rec == cur)
+			return buildFrom(cur, pads[curPad].loop, curPad);
+		return build(cur, curFind, curBars, curPlace);
+	}
+
+	// ---------------------------------------------------------------- the PADS (worker)
+	std::string padFile(int i) { return system::join(getPatchStorageDirectory(), string::f("pad%d.wav", i + 1)); }
+
+	void setPadBits() {
+		int bits = 0;
+		for (int i = 0; i < NUM_PADS; i++)
+			if (pads[i].rec)
+				bits |= 1 << i;
+		padFull = bits;
+		// what the patch keeps about them (dataToJson), what the menus show
+		json_t* a = json_array();
+		std::lock_guard<std::mutex> lk(smx);
+		for (int i = 0; i < NUM_PADS; i++) {
+			const Pad& pd = pads[i];
+			if (!pd.rec) {
+				json_array_append_new(a, json_null());
+				padTitle[i] = "";
+				continue;
+			}
+			const Meta& m = pd.rec->meta;
+			json_t* o = json_object();
+			json_object_set_new(o, "bars", json_integer(pd.loop.bars));
+			json_object_set_new(o, "bpm", json_real(pd.rec->an.bpm));
+			json_t* b = json_array();
+			for (double v : pd.loop.beatPos)
+				json_array_append_new(b, json_real(v));
+			json_object_set_new(o, "beats", b);
+			json_object_set_new(o, "artist", json_string(m.artist.c_str()));
+			json_object_set_new(o, "title", json_string(m.title.c_str()));
+			json_object_set_new(o, "year", json_string(m.year.c_str()));
+			json_object_set_new(o, "genre", json_string(m.genre.c_str()));
+			json_object_set_new(o, "source", json_string(m.source.c_str()));
+			json_array_append_new(a, o);
+			padTitle[i] = (m.artist.empty() ? "" : m.artist + " · ") + m.title;
+		}
+		if (padsState)
+			json_decref(padsState);
+		padsState = a;
+	}
+
+	/** Keep the loop playing on PAD i: the part of the record around it, as WAV in the patch's folder. */
+	void savePad(int i) {
+		Play* p = alive.empty() ? nullptr : alive.back().get();
+		if (!p || !p->rec) {
+			setStatus("NOTHING TO KEEP · PRESS NEXT");
+			return;
+		}
+		const Rec& r = *p->rec;
+		double beat = p->loop.length() / (4.0 * p->loop.bars);
+		long s0 = std::max(0L, (long) std::floor(p->loop.start() - beat * 1.1));
+		long s1 = std::min((long) r.audio.frames(), (long) std::ceil(p->loop.end() + beat * 1.1));
+		if (s1 - s0 < 256)
+			return;
+		std::shared_ptr<Rec> nr = std::make_shared<Rec>();
+		nr->meta = r.meta;
+		nr->audio.sr = r.audio.sr;
+		nr->audio.L.assign(r.audio.L.begin() + s0, r.audio.L.begin() + s1);
+		if (!r.audio.R.empty())
+			nr->audio.R.assign(r.audio.R.begin() + s0, r.audio.R.begin() + s1);
+		nr->an.sr = r.audio.sr;
+		nr->an.bpm = r.an.bpm;
+		nr->an.ok = true;
+		makeOverview(*nr);
+		Loop lp = p->loop;
+		for (double& v : lp.beatPos)
+			v -= s0;
+		lp.beat = 0;
+		system::createDirectories(createPatchStorageDirectory());
+		if (!writeWav(padFile(i), nr->audio, 0, nr->audio.frames(), 32)) {
+			setStatus("PAD NOT SAVED");
+			return;
+		}
+		pads[i].rec = nr;
+		pads[i].loop = lp;
+		setPadBits();
+		setStatus(string::f("PAD %d KEPT", i + 1));
+	}
+
+	void clearPad(int i) {
+		if (!pads[i].rec)
+			return;
+		system::remove(padFile(i));
+		pads[i] = Pad();
+		if (curPad == i)
+			curPad = -1, padActive = -1;
+		setPadBits();
+	}
+
+	void playPad(int i) {
+		if (!pads[i].rec)
+			return;
+		if (cur)
+			pushHistory();
+		cur = pads[i].rec;
+		curPad = i;
+		padActive = i;
+		handOver(buildFrom(cur, pads[i].loop, i));
+		showRec(cur);
+	}
+
+	/** The PADS of a patch: their WAVs from the patch's folder. */
+	void loadPads(json_t* a) {
+		for (int i = 0; i < NUM_PADS && i < (int) json_array_size(a); i++) {
+			json_t* o = json_array_get(a, i);
+			pads[i] = Pad();
+			if (!json_is_object(o))
+				continue;
+			std::shared_ptr<Rec> r = std::make_shared<Rec>();
+			std::string err;
+			if (!decodeFile(padFile(i), r->audio, err))
+				continue;
+			auto str = [&](const char* k) {
+				json_t* v = json_object_get(o, k);
+				return json_is_string(v) ? std::string(json_string_value(v)) : std::string();
+			};
+			r->meta.artist = str("artist"), r->meta.title = str("title"), r->meta.year = str("year");
+			r->meta.genre = str("genre"), r->meta.source = str("source");
+			r->an.sr = r->audio.sr;
+			r->an.bpm = (float) json_number_value(json_object_get(o, "bpm"));
+			r->an.ok = true;
+			makeOverview(*r);
+			Loop lp;
+			lp.bars = std::max(1, (int) json_integer_value(json_object_get(o, "bars")));
+			json_t* b = json_object_get(o, "beats");
+			for (size_t k = 0; k < json_array_size(b); k++)
+				lp.beatPos.push_back(json_number_value(json_array_get(b, k)));
+			if ((int) lp.beatPos.size() != 4 * lp.bars + 1)
+				continue;
+			pads[i].rec = r;
+			pads[i].loop = lp;
+		}
+		setPadBits();
+	}
+
+	/** A PAD's loop as WAV in KEEP/Loops: raw (the record's tempo, no effects) or as heard (the tempo now, EQ, COLOR,
+	 *  VINYL). */
+	void exportPad(int i, bool fx) {
+		const Pad& pd = pads[i];
+		if (!pd.rec)
+			return;
+		const Rec& r = *pd.rec;
+		std::string dir = system::join(keepDir, "Loops");
+		system::createDirectories(dir);
+		std::string base = safeName((r.meta.artist.empty() ? "" : r.meta.artist + " - ") + r.meta.title);
+		Audio out;
+		out.sr = r.audio.sr;
+		float bpmOut;
+		if (!fx) {
+			long a = (long) std::llround(pd.loop.start()), b = (long) std::llround(pd.loop.end());
+			a = std::max(0L, a), b = std::min((long) r.audio.frames(), b);
+			out.L.assign(r.audio.L.begin() + a, r.audio.L.begin() + b);
+			out.R.assign((r.audio.R.empty() ? r.audio.L : r.audio.R).begin() + a, (r.audio.R.empty() ? r.audio.L : r.audio.R).begin() + b);
+			bpmOut = r.an.bpm;
+		} else {
+			float bpm = bpmNow.load();
+			int sync = (int) params[SYNC_PARAM].getValue();
+			if (bpm <= 1.f || sync == S_FREE)
+				bpm = r.an.bpm;
+			std::unique_ptr<Play> p(buildFrom(pd.rec, pd.loop, i, bpm));
+			int bars = pd.loop.bars;
+			double len16 = 16.0 * bars;
+			double spb16 = 60.0 / bpm / 4.0 * out.sr;
+			size_t n = (size_t) std::llround(len16 * spb16);
+			Isolator is;
+			Color co;
+			Vinyl vi;
+			is.setup(out.sr), co.setup(out.sr), vi.setup(out.sr);
+			float tg[3];
+			const int kp[3] = {KLOW_PARAM, KMID_PARAM, KHIGH_PARAM}, eq[3] = {EQLOW_PARAM, EQMID_PARAM, EQHIGH_PARAM};
+			for (int b = 0; b < 3; b++)
+				tg[b] = params[kp[b]].getValue() > 0.5f ? 0.f : Isolator::gainOf(params[eq[b]].getValue());
+			is.g[0] = tg[0], is.g[1] = tg[1], is.g[2] = tg[2];
+			out.L.resize(n), out.R.resize(n);
+			float st = std::round(startBeats() * 100.f) / 100.f, se = semis();
+			// twice round: the second time the filters already know the loop, so its end meets its start
+			for (int pass = 0; pass < 2; pass++)
+				for (size_t k = 0; k < n; k++) {
+					float l = 0, rr = 0;
+					sampleAt(p.get(), k / spb16, spb16, out.sr, st, se, sync == S_FREE ? S_REPITCH : sync, l, rr);
+					is.process(l, rr, tg);
+					co.process(l, rr, params[FILTER_PARAM].getValue(), params[DRIVE_PARAM].getValue(),
+					           params[CRUSH_PARAM].getValue(), params[PUNCH_PARAM].getValue());
+					vi.process(l, rr, params[DUST_PARAM].getValue());
+					if (pass == 1)
+						out.L[k] = l, out.R[k] = rr;
+				}
+			bpmOut = bpm;
+		}
+		std::string path = system::join(dir, base + string::f(" %.0fbpm %s.wav", bpmOut, fx ? "fx" : "raw"));
+		bool ok = writeWav(path, out, 0, out.frames(), 24);
+		setStatus(ok ? "SAVED · " + system::getFilename(path) : "SAVING FAILED");
+	}
+
+	void padCommands() {
+		std::deque<std::pair<int, int>> cmds;
+		{
+			std::lock_guard<std::mutex> lk(wmx);
+			cmds.swap(padCmds);
+		}
+		int press = padPress.exchange(0);
+		for (int i = 0; i < NUM_PADS; i++)
+			if (press >> i & 1)
+				cmds.push_back({PC_PRESS, i});
+		for (const auto& c : cmds) {
+			int i = clamp(c.second, 0, NUM_PADS - 1);
+			if (c.first == PC_PRESS)
+				pads[i].rec ? playPad(i) : savePad(i);
+			else if (c.first == PC_SAVE)
+				savePad(i);
+			else if (c.first == PC_CLEAR)
+				clearPad(i);
+			else
+				exportPad(i, c.first == PC_FX);
+		}
+	}
+	std::atomic<int> padPress{0}; // bit i: PAD i pressed (audio thread)
+
+	/** STRETCH / REPITCH with PITCH: render the loop for the tempo playing now, or `bpm` (worker). */
+	void stretchFor(Play* p, float bpm = -1.f) {
 		int sync = (int) params[SYNC_PARAM].getValue();
 		p->sync = sync;
 		float s = std::round(semis() * 10.f) / 10.f, st = std::round(startBeats() * 100.f) / 100.f;
-		float bpm = bpmNow.load();
+		if (bpm < 0.f)
+			bpm = bpmNow.load();
 		const Rec& r = *p->rec;
 		double nativeLen = p->loop.length();
 		double outLen = bpm > 1.f ? 4.0 * p->loop.bars * 60.0 / bpm * r.audio.sr : nativeLen;
@@ -641,6 +923,17 @@ struct Kiste : Module {
 			if (quit)
 				break;
 			freeRetired();
+			// the PADS of the patch
+			json_t* pj = nullptr;
+			{
+				std::lock_guard<std::mutex> lk(wmx);
+				std::swap(pj, padJson);
+			}
+			if (pj) {
+				loadPads(pj);
+				json_decref(pj);
+			}
+			padCommands();
 			int find = (int) params[FIND_PARAM].getValue();
 			int bars = barsWanted();
 			// the record of the patch
@@ -676,6 +969,7 @@ struct Kiste : Module {
 					if (cur)
 						pushHistory();
 					cur = r;
+					curPad = -1, padActive = -1;
 					curFind = find, curBars = bars, curPlace = 0;
 					Play* p = build(cur, find, bars, 0);
 					if (p) {
@@ -689,22 +983,43 @@ struct Kiste : Module {
 			}
 			if (reqLoop.exchange(0) && cur) {
 				pushHistory();
-				curPlace++;
-				curFind = find, curBars = bars;
-				handOver(build(cur, find, bars, curPlace));
+				if (curPad >= 0) { // a PAD plays: on with the record dug last
+					if (dugRec) {
+						cur = dugRec, curPlace = dugPlace + 1;
+						curPad = -1, padActive = -1;
+						curFind = find, curBars = bars;
+						handOver(build(cur, find, bars, curPlace));
+						showRec(cur);
+					} else
+						setStatus("A PAD PLAYS · NEXT TO DIG");
+				} else {
+					curPlace++;
+					curFind = find, curBars = bars;
+					handOver(build(cur, find, bars, curPlace));
+				}
 			}
 			if (reqBack.exchange(0) && !history.empty()) {
 				Step s = history.back();
 				history.pop_back();
 				cur = s.rec;
 				curFind = s.find, curBars = s.bars, curPlace = s.placeIdx;
-				handOver(build(cur, s.find, s.bars, s.placeIdx));
+				if (s.pad >= 0) {
+					curPad = s.pad; // (its loop comes back even if the PAD changed since)
+					padActive = pads[s.pad].rec == s.rec ? s.pad : -1;
+					handOver(buildFrom(cur, s.loop, s.pad));
+				} else {
+					curPad = -1, padActive = -1;
+					handOver(build(cur, s.find, s.bars, s.placeIdx));
+				}
 				showRec(cur);
 			}
+			// the record dug last (LOOP goes on with it after a PAD)
+			if (cur && curPad < 0)
+				dugRec = cur, dugPlace = curPlace;
 			if (reqKeep.exchange(0) && cur)
 				keep(*cur);
 			// FIND or BARS changed: the same record, the best place for it (BARS: the same start)
-			if (cur && (find != curFind || bars != curBars)) {
+			if (cur && curPad < 0 && (find != curFind || bars != curBars)) {
 				int idx = 0;
 				if (find == curFind) { // only BARS: the place nearest to the one playing
 					const auto& now = cur->an.places[barsIndex(curBars)][curFind];
@@ -730,10 +1045,14 @@ struct Kiste : Module {
 				float bpm = bpmNow.load();
 				bool tempoMoved = (sp->forBpm <= 0.f) != (bpm <= 0.f) || (bpm > 0 && std::fabs(bpm / sp->forBpm - 1.f) > 0.003f);
 				bool stretchy = sync == S_STRETCH || (sync == S_REPITCH && std::fabs(s) > 0.05f);
-				bool rebuild = std::fabs(params[SENS_PARAM].getValue() - sensUsed.load()) > 0.02f || sync != sp->sync ||
-				               (stretchy && (tempoMoved || std::fabs(s - sp->forSemis) > 0.05f || std::fabs(st - sp->forStart) > 0.005f));
-				if (rebuild)
-					handOver(build(cur, curFind, curBars, curPlace));
+				bool again = sync != sp->sync ||
+				             (stretchy && (tempoMoved || std::fabs(s - sp->forSemis) > 0.05f || std::fabs(st - sp->forStart) > 0.005f));
+				if (again) {
+					Play* np = rebuild();
+					if (np && curPad < 0)
+						np->find = curFind; // (build set the place; buildFrom keeps the PAD)
+					handOver(np);
+				}
 			}
 			// the next record, ready for NEXT (after a failure: again in 20 s)
 			if (cur && !reqNext.load() && !quit) {
@@ -762,6 +1081,8 @@ struct Kiste : Module {
 		}
 	}
 	double preloadFailedAt = -100, lastTrim = 0;
+	std::shared_ptr<Rec> dugRec; // worker
+	int dugPlace = 0;
 	std::string preloadQuery;
 	std::string queryKey() {
 		return string::f("%d/%d/%d/%.1f", (int) params[GENRE_PARAM].getValue(), (int) params[DECADE_PARAM].getValue(),
@@ -769,7 +1090,11 @@ struct Kiste : Module {
 	}
 
 	void pushHistory() {
-		history.push_back({cur, curFind, curBars, curPlace});
+		Step st;
+		st.rec = cur, st.find = curFind, st.bars = curBars, st.placeIdx = curPlace, st.pad = curPad;
+		if (curPad >= 0 && !alive.empty())
+			st.loop = alive.back()->loop;
+		history.push_back(st);
 		while (history.size() > 30)
 			history.pop_front();
 	}
@@ -858,7 +1183,18 @@ struct Kiste : Module {
 			reqBack = 1;
 		if (pressed[3])
 			reqKeep = 1;
-		if (pressed[0] || pressed[1] || pressed[2] || pressed[3])
+		// the PADS: a press or a trigger
+		int padBits = 0;
+		for (int i = 0; i < NUM_PADS; i++) {
+			bool b = padBtn[i].process(params[PAD_PARAM + i].getValue());
+			if (padIn[i].process(inputs[PAD_INPUT + i].getVoltage(), 0.1f, 1.f) && (padFull.load() >> i & 1))
+				b = true;
+			if (b)
+				padBits |= 1 << i;
+		}
+		if (padBits)
+			padPress.fetch_or(padBits);
+		if (pressed[0] || pressed[1] || pressed[2] || pressed[3] || padBits)
 			wcv.notify_all();
 
 		// ---- a new Play: at the next beat (at once if nothing plays or nothing runs)
@@ -908,8 +1244,6 @@ struct Kiste : Module {
 			if (now) {
 				np = pending.exchange(nullptr);
 				if (np) {
-					for (auto& s : shot)
-						s = nullptr; // the one-shots belong to the Play before
 					if (fading)
 						retire(fading);
 					fading = p;
@@ -948,18 +1282,10 @@ struct Kiste : Module {
 				outL = outL * (1.f - fadeOut) + fl * fadeOut;
 				outR = outR * (1.f - fadeOut) + fr * fadeOut;
 			}
-			// the drums of the record: triggers
 			int bars = p->loop.bars;
 			double ph = std::fmod(pos16 - retrigOff, 16.0 * bars);
 			if (ph < 0)
 				ph += 16.0 * bars;
-			int st = (int) ph;
-			if (st != lastStep && st < (int) p->hits.steps.size()) {
-				for (int d = 0; d < NUM_DRUMS; d++)
-					if (p->hits.steps[st] >> d & 1)
-						outPulse[d].trigger(1e-3f);
-			}
-			lastStep = st;
 			loopPhase = (float) (ph / (16.0 * bars));
 		} else {
 			lastStep = -1;
@@ -988,27 +1314,10 @@ struct Kiste : Module {
 			lights[KLOW_LIGHT + b].setBrightness(kill ? 1.f : 0.f);
 		}
 		iso.process(outL, outR, tg);
-		// ---- the record's one-shots (after the isolator: killing the record's LOW keeps your kick)
-		const int dIn[3] = {KICK_INPUT, SNARE_INPUT, HAT_INPUT}, dLv[3] = {LKICK_PARAM, LSNARE_PARAM, LHAT_PARAM};
-		for (int d = 0; d < NUM_DRUMS; d++) {
-			if (drumT[d].process(inputs[dIn[d]].getVoltage(), 0.1f, 1.f) && p)
-				shot[d] = &p->shots[d], shotPos[d] = 0;
-			if (shot[d] && shotPos[d] >= 0) {
-				if (shot[d]->L.empty()) {
-					shotPos[d] = -1;
-					continue;
-				}
-				float gn = params[dLv[d]].getValue();
-				gn *= gn * 1.5f;
-				size_t n = shot[d]->L.size();
-				if (shotPos[d] < n - 2) {
-					outL += readAt(shot[d]->L, shotPos[d]) * gn;
-					outR += readAt(shot[d]->R, shotPos[d]) * gn;
-					shotPos[d] += shot[d]->srcSr / sr;
-				} else
-					shotPos[d] = -1;
-			}
-		}
+		// ---- COLOR
+		color.setup(sr);
+		color.process(outL, outR, params[FILTER_PARAM].getValue(), params[DRIVE_PARAM].getValue(), params[CRUSH_PARAM].getValue(),
+		              params[PUNCH_PARAM].getValue());
 		// ---- vinyl, level
 		vinyl.setup(sr);
 		vinyl.process(outL, outR, params[DUST_PARAM].getValue());
@@ -1016,8 +1325,6 @@ struct Kiste : Module {
 		float gain = lv * lv * 2.f;
 		outputs[L_OUTPUT].setVoltage(clamp(outL * gain * 5.f, -11.f, 11.f));
 		outputs[R_OUTPUT].setVoltage(clamp(outR * gain * 5.f, -11.f, 11.f));
-		for (int d = 0; d < NUM_DRUMS; d++)
-			outputs[KICK_OUTPUT + d].setVoltage(outPulse[d].process(args.sampleTime) ? 10.f : 0.f);
 		// ---- lights
 		float dt = args.sampleTime;
 		lights[NEXT_LIGHT].setBrightnessSmooth(digging ? 0.5f + 0.5f * std::sin(blink = std::fmod(blink + dt * 12.f, 6.2832f)) : pressed[0], dt);
@@ -1026,11 +1333,12 @@ struct Kiste : Module {
 		lights[KEEP_LIGHT].setBrightnessSmooth(keptFlash > 0.f ? 1.f : 0.f, dt);
 		if (pressed[3])
 			keptFlash = 0.4f;
+		int full = padFull.load(), act = padActive.load();
+		for (int i = 0; i < NUM_PADS; i++)
+			lights[PAD_LIGHT + i].setBrightness(i == act ? 1.f : (full >> i & 1) ? 0.22f : 0.f);
 		keptFlash -= dt;
 		speedNow = p && run ? (float) speedOf(p, bpm) : 0.f;
 	}
-	const OneShot* shot[NUM_DRUMS] = {nullptr, nullptr, nullptr};
-	double shotPos[NUM_DRUMS] = {-1, -1, -1};
 	float blink = 0.f, keptFlash = 0.f;
 
 	double speedOf(Play* p, float bpm) {
@@ -1051,7 +1359,7 @@ struct Kiste : Module {
 		// all slots taken (cannot happen at the worker's pace): leak rather than free on the audio thread
 	}
 
-	/** One sample of a Play at the position pos16 (in 16ths). `main`: the one that keeps the SLICE / FREE state. */
+	/** One sample of a Play at the position pos16 (in 16ths). `main`: the one that keeps the FREE state. */
 	void renderPlay(Play* p, double pos16, float sr, float& outL, float& outR, bool main) {
 		const Rec& r = *p->rec;
 		const Audio& a = r.audio;
@@ -1062,17 +1370,11 @@ struct Kiste : Module {
 			ph += len16;
 		float st = std::round(startBeats() * 100.f) / 100.f;
 		float s = semis();
-		double pitchRatio = std::pow(2.0, s / 12.0);
-		float bpm = bpmNow.load();
-		double spb16 = bpm > 0.f ? 60.0 / bpm / 4.0 * sr : p->loop.length() / len16 / a.sr * sr; // engine samples per 16th
-		// the seam: FADE ms at the loop's ends
-		double fadeS = std::max(1.0, fadeMs.load() * 0.001 * sr);
-		double toEdge = std::min(ph, len16 - ph) * spb16;
-		float seam = (float) std::min(1.0, toEdge / fadeS);
-		const std::vector<float>& R = a.R.empty() ? a.L : a.R;
-		int sync = p->sync;
-		if (sync == S_FREE) {
+		if (p->sync == S_FREE) {
 			// the record's own tempo, PITCH changes speed (as a record player)
+			double pitchRatio = std::pow(2.0, s / 12.0);
+			double fadeS = std::max(1.0, fadeMs.load() * 0.001 * sr);
+			const std::vector<float>& R = a.R.empty() ? a.L : a.R;
 			double s0 = p->loop.srcAt(0, st), s1 = p->loop.srcAt(len16, st);
 			double& fs = main ? freeSrc : freeSrcFade;
 			if (fs < s0 || fs >= s1)
@@ -1083,23 +1385,42 @@ struct Kiste : Module {
 			fs += a.sr / sr * pitchRatio;
 			return;
 		}
+		float bpm = bpmNow.load();
+		double spb16 = bpm > 0.f ? 60.0 / bpm / 4.0 * sr : p->loop.length() / len16 / a.sr * sr; // engine samples per 16th
+		sampleAt(p, ph, spb16, sr, st, s, p->sync, outL, outR);
+	}
+
+	/** One sample at the place ph (16ths into the loop), spb16 output samples per 16th: STRETCH, REPITCH, SLICE. Keeps
+	 *  no state, so the WAV export uses it too. */
+	void sampleAt(const Play* p, double ph, double spb16, float sr, float st, float s, int sync, float& outL, float& outR) {
+		const Audio& a = p->rec->audio;
+		const std::vector<float>& R = a.R.empty() ? a.L : a.R;
+		double len16 = 16.0 * p->loop.bars;
+		ph = std::fmod(ph, len16);
+		if (ph < 0)
+			ph += len16;
+		// the seam: FADE ms at the loop's ends
+		double fadeS = std::max(1.0, fadeMs.load() * 0.001 * sr);
+		double toEdge = std::min(ph, len16 - ph) * spb16;
+		float seam = (float) std::min(1.0, toEdge / fadeS);
 		if (sync == S_SLICE) {
 			// each 16th starts where it is in the record and plays on at the record's speed (PITCH: faster / slower)
+			double pitchRatio = std::pow(2.0, s / 12.0);
 			int step = (int) ph;
-			double into = (ph - step) * spb16; // engine samples since the 16th began
+			double into = (ph - step) * spb16; // output samples since the 16th began
 			double src = p->loop.srcAt(step, st) + into * a.sr / sr * pitchRatio;
 			float g = (float) std::min(1.0, into / (0.002 * sr)); // a short fade in each 16th
 			float gEnd = (float) std::min(1.0, (spb16 - into) / (0.002 * sr));
 			g = std::min(g, std::max(0.f, gEnd));
 			// the 16th before rings out under the fade in
 			double prevSrc = p->loop.srcAt(step == 0 ? len16 - 1 : step - 1, st) + (into + spb16) * a.sr / sr * pitchRatio;
-			float gp = 1.f - g;
-			outL = (readAt(a.L, src) * g + readAt(a.L, prevSrc) * gp * (into < 0.002 * sr ? 1.f : 0.f)) * seam;
-			outR = (readAt(R, src) * g + readAt(R, prevSrc) * gp * (into < 0.002 * sr ? 1.f : 0.f)) * seam;
+			float gp = into < 0.002 * sr ? 1.f - g : 0.f;
+			outL = (readAt(a.L, src) * g + readAt(a.L, prevSrc) * gp) * seam;
+			outR = (readAt(R, src) * g + readAt(R, prevSrc) * gp) * seam;
 			return;
 		}
 		// STRETCH, REPITCH: the rendered loop if there is one for this tempo, else the record player
-		if (!p->stretched.L.empty() && (sync == S_STRETCH || sync == S_REPITCH)) {
+		if (!p->stretched.L.empty()) {
 			const Audio& b = p->stretched;
 			double idx = ph / len16 * b.frames();
 			outL = readAt(b.L, idx) * seam;
@@ -1169,15 +1490,6 @@ struct Display : TransparentWidget {
 			nvgStrokeColor(vg, ACC);
 			nvgStrokeWidth(vg, 0.9f);
 			nvgStroke(vg);
-			// the drums found
-			int S = (int) p->hits.steps.size();
-			for (int s = 0; s < S; s++) {
-				uint8_t b = p->hits.steps[s];
-				if (!b)
-					continue;
-				const char* t = (b & 1) ? "K" : (b & 2) ? "S" : "H";
-				gui::text(vg, font, x0 + 2 + (w - 4) * (s + 0.5f) / S, ly - 0.5f, t, 5.0f, gui::TXT, NVG_ALIGN_CENTER, 0.f);
-			}
 			float ph = module ? module->loopPhase.load() : -1.f;
 			if (ph >= 0.f) {
 				float x = x0 + 2 + (w - 4) * ph;
@@ -1194,8 +1506,9 @@ struct Display : TransparentWidget {
 		if (module) {
 			int bp = (int) module->params[Kiste::BARS_PARAM].getValue();
 			int bars = p ? p->loop.bars : module->barsWanted();
-			line = string::f("%s%d BAR%s · %s", bp == 0 ? "FOLLOW · " : "", bars, bars > 1 ? "S" : "",
-			                 FIND_NAMES[(int) module->params[Kiste::FIND_PARAM].getValue()]);
+			int pa = module->padActive.load();
+			line = string::f("%s%d BAR%s · %s", bp == 0 && pa < 0 ? "FOLLOW · " : "", bars, bars > 1 ? "S" : "",
+			                 pa >= 0 ? string::f("PAD %d", pa + 1).c_str() : FIND_NAMES[(int) module->params[Kiste::FIND_PARAM].getValue()]);
 			if (rec) {
 				float b = module->bpmNow.load();
 				line += b > 0.f ? string::f(" · %.0f → %.0f BPM", rec->an.bpm, b) : string::f(" · %.0f BPM", rec->an.bpm);
@@ -1220,7 +1533,9 @@ struct Display : TransparentWidget {
 				l2 += (l2.empty() ? "" : " · ") + m.year;
 			l2 += (l2.empty() ? "" : " · ") + (m.source == "ARCHIVE" ? std::string("INTERNET ARCHIVE") : std::string("LOCAL"));
 			l3 = string::f("%.0f BPM", rec->an.bpm);
-			if (p)
+			if (p && p->pad >= 0)
+				l3 += string::f(" · PAD %d", p->pad + 1);
+			else if (p)
 				l3 += string::f(" · LOOP %d OF %d", p->placeIdx + 1, p->placeCount);
 			l3 += string::f(" · DIG #%d · KEPT %d", module->digCount.load(), module->keptCount.load());
 		} else if (!module)
@@ -1316,8 +1631,90 @@ struct Platter : TransparentWidget {
 	}
 };
 
+/** FIND and SYNC: a bar of tabs, the chosen one filled. */
+struct Tabs : ParamWidget {
+	std::vector<std::string> names;
+	void draw(const DrawArgs& args) override {
+		NVGcontext* vg = args.vg;
+		int n = (int) names.size();
+		int sel = getParamQuantity() ? (int) std::round(getParamQuantity()->getValue()) : 0;
+		float seg = box.size.x / n, pad = mm2px(0.4f);
+		auto font = gui::boldFont();
+		// the frame (covers the field drawn on the panel)
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, 0, 0, box.size.x, box.size.y, mm2px(0.9f));
+		nvgFillColor(vg, nvgRGB(0x0b, 0x0c, 0x0f));
+		nvgFill(vg);
+		for (int i = 0; i < n; i++) {
+			bool on = i == sel;
+			nvgBeginPath(vg);
+			nvgRoundedRect(vg, i * seg + pad, pad, seg - 2 * pad, box.size.y - 2 * pad, mm2px(1.f));
+			nvgFillColor(vg, on ? ACC : nvgRGB(0x15, 0x17, 0x1c));
+			nvgFill(vg);
+			nvgStrokeColor(vg, on ? ACC : nvgRGB(0x2c, 0x2e, 0x36));
+			nvgStrokeWidth(vg, mm2px(0.25f));
+			nvgStroke(vg);
+			gui::text(vg, font, i * seg + seg / 2, box.size.y / 2 + mm2px(0.6f), names[i], mm2px(1.9f),
+			          on ? nvgRGB(0x0b, 0x0c, 0x0f) : gui::TXT, NVG_ALIGN_CENTER, mm2px(0.3f));
+		}
+	}
+	void onButton(const ButtonEvent& e) override {
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT && getParamQuantity()) {
+			int n = (int) names.size();
+			int i = clamp((int) (e.pos.x / box.size.x * n), 0, n - 1);
+			ParamQuantity* q = getParamQuantity();
+			float old = q->getValue();
+			q->setValue((float) i);
+			if (old != (float) i) {
+				history::ParamChange* h = new history::ParamChange;
+				h->name = "change " + q->name;
+				h->moduleId = q->module->id;
+				h->paramId = q->paramId;
+				h->oldValue = old;
+				h->newValue = (float) i;
+				APP->history->push(h);
+			}
+			e.consume(this);
+			return;
+		}
+		ParamWidget::onButton(e);
+	}
+};
+
 template <int R, int G, int B>
 using Btn = VCVLightBezel<gui::AccentLight<R, G, B>>;
+
+/** A PAD: press it (empty: keep the loop playing; full: play it), right-click for more. */
+struct PadButton : VCVLightBezel<gui::AccentLight<0x2e, 0xc4, 0xb6>> {
+	Kiste* kiste = nullptr;
+	int pad = 0;
+	void appendContextMenu(Menu* menu) override {
+		Kiste* m = kiste;
+		if (!m)
+			return;
+		int i = pad;
+		bool full = m->padFull.load() >> i & 1;
+		std::string title;
+		{
+			std::lock_guard<std::mutex> lk(m->smx);
+			title = m->padTitle[i];
+		}
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel(full ? title : "Empty"));
+		auto cmd = [=](int what) {
+			std::lock_guard<std::mutex> lk(m->wmx);
+			m->padCmds.push_back({what, i});
+			m->wcv.notify_all();
+		};
+		menu->addChild(createMenuItem(full ? "Keep the loop playing here instead" : "Keep the loop playing here", "",
+		                              [=]() { cmd(Kiste::PC_SAVE); }));
+		if (full) {
+			menu->addChild(createMenuItem("Save the loop as WAV, raw (KEEP › Loops)", "", [=]() { cmd(Kiste::PC_RAW); }));
+			menu->addChild(createMenuItem("Save the loop as WAV, as heard (KEEP › Loops)", "", [=]() { cmd(Kiste::PC_FX); }));
+			menu->addChild(createMenuItem("Clear", "", [=]() { cmd(Kiste::PC_CLEAR); }));
+		}
+	}
+};
 template <int R, int G, int B>
 using Latch = VCVLightBezelLatch<gui::AccentLight<R, G, B>>;
 
@@ -1354,8 +1751,15 @@ struct KisteWidget : ModuleWidget {
 		addParam(createLightParamCentered<Btn<0x2e, 0xc4, 0xb6>>(P(L::LOOP), module, Kiste::LOOP_PARAM, Kiste::LOOP_LIGHT));
 		addParam(createLightParamCentered<Btn<0x2e, 0xc4, 0xb6>>(P(L::BACK), module, Kiste::BACK_PARAM, Kiste::BACK_LIGHT));
 		addParam(createLightParamCentered<Btn<0x2e, 0xc4, 0xb6>>(P(L::KEEP), module, Kiste::KEEP_PARAM, Kiste::KEEP_LIGHT));
-		lamps(L::FIND, Kiste::FIND_PARAM, NUM_FIND, module);
-		lamps(L::SYNC, Kiste::SYNC_PARAM, NUM_SYNC, module);
+		tabs(L::FIND, Kiste::FIND_PARAM, {"GROOVE", "BREAK", "MUSIC", "ANY"}, module);
+		tabs(L::SYNC, Kiste::SYNC_PARAM, {"STRETCH", "REPITCH", "SLICE", "FREE"}, module);
+		const float* padAt[NUM_PADS] = {L::PAD1, L::PAD2, L::PAD3, L::PAD4, L::PAD5, L::PAD6, L::PAD7, L::PAD8};
+		for (int i = 0; i < NUM_PADS; i++) {
+			PadButton* b = createLightParamCentered<PadButton>(P(padAt[i]), module, Kiste::PAD_PARAM + i, Kiste::PAD_LIGHT + i);
+			b->kiste = module;
+			b->pad = i;
+			addParam(b);
+		}
 
 		field(L::GENRE, Kiste::GENRE_PARAM, NUM_GENRES, "GENRE", [](int i) { return std::string(GENRE_NAMES[i]); }, module);
 		field(L::DECADE, Kiste::DECADE_PARAM, NUM_DECADES, "DECADE", [](int i) { return decadeName(i); }, module);
@@ -1368,10 +1772,10 @@ struct KisteWidget : ModuleWidget {
 		addChild(pl);
 
 		addParam(createParamCentered<GSmallKnob>(P(L::RARE), module, Kiste::RARE_PARAM));
-		addParam(createParamCentered<GSmallKnob>(P(L::SENS), module, Kiste::SENS_PARAM));
-		addParam(createParamCentered<GSmallKnob>(P(L::LKICK), module, Kiste::LKICK_PARAM));
-		addParam(createParamCentered<GSmallKnob>(P(L::LSNARE), module, Kiste::LSNARE_PARAM));
-		addParam(createParamCentered<GSmallKnob>(P(L::LHAT), module, Kiste::LHAT_PARAM));
+		addParam(createParamCentered<GSmallKnob>(P(L::FILTER), module, Kiste::FILTER_PARAM));
+		addParam(createParamCentered<GSmallKnob>(P(L::DRIVE), module, Kiste::DRIVE_PARAM));
+		addParam(createParamCentered<GSmallKnob>(P(L::CRUSH), module, Kiste::CRUSH_PARAM));
+		addParam(createParamCentered<GSmallKnob>(P(L::PUNCH), module, Kiste::PUNCH_PARAM));
 		addParam(createParamCentered<GKnob>(P(L::EQLOW), module, Kiste::EQLOW_PARAM));
 		addParam(createParamCentered<GKnob>(P(L::EQMID), module, Kiste::EQMID_PARAM));
 		addParam(createParamCentered<GKnob>(P(L::EQHIGH), module, Kiste::EQHIGH_PARAM));
@@ -1383,20 +1787,26 @@ struct KisteWidget : ModuleWidget {
 		addParam(createParamCentered<GSmallKnob>(P(L::DUST), module, Kiste::DUST_PARAM));
 		addParam(createParamCentered<GSmallKnob>(P(L::LEVEL), module, Kiste::LEVEL_PARAM));
 
-		const float* ins[] = {L::GATE, L::VEL, L::CLOCK, L::RESET, L::RETRIG, L::NEXT_IN, L::LOOP_IN, L::START_IN, L::PITCH_IN,
-		                      L::IN_KICK, L::IN_SNARE, L::IN_HAT, L::KLOW_IN, L::KMID_IN, L::KHIGH_IN};
-		for (int i = 0; i < Kiste::INPUTS_LEN; i++)
-			addInput(createInputCentered<PJ301MPort>(P(ins[i]), module, i));
-		const float* outs[] = {L::G_KICK, L::G_SNARE, L::G_HAT, L::OUT_L, L::OUT_R};
-		for (int i = 0; i < Kiste::OUTPUTS_LEN; i++)
-			addOutput(createOutputCentered<PJ301MPort>(P(outs[i]), module, i));
+		const std::pair<const float*, int> ins[] = {
+		    {L::GATE, Kiste::GATE_INPUT},       {L::VEL, Kiste::VEL_INPUT},     {L::CLOCK, Kiste::CLOCK_INPUT},
+		    {L::RESET, Kiste::RESET_INPUT},     {L::RETRIG, Kiste::RETRIG_INPUT}, {L::NEXT_IN, Kiste::NEXT_INPUT},
+		    {L::LOOP_IN, Kiste::LOOP_INPUT},    {L::START_IN, Kiste::START_INPUT}, {L::PITCH_IN, Kiste::PITCH_INPUT},
+		    {L::KLOW_IN, Kiste::KLOW_INPUT},    {L::KMID_IN, Kiste::KMID_INPUT}, {L::KHIGH_IN, Kiste::KHIGH_INPUT},
+		    {L::PI1, Kiste::PAD_INPUT + 0},     {L::PI2, Kiste::PAD_INPUT + 1}, {L::PI3, Kiste::PAD_INPUT + 2},
+		    {L::PI4, Kiste::PAD_INPUT + 3},     {L::PI5, Kiste::PAD_INPUT + 4}, {L::PI6, Kiste::PAD_INPUT + 5},
+		    {L::PI7, Kiste::PAD_INPUT + 6},     {L::PI8, Kiste::PAD_INPUT + 7}};
+		for (const auto& in : ins)
+			addInput(createInputCentered<PJ301MPort>(P(in.first), module, in.second));
+		addOutput(createOutputCentered<PJ301MPort>(P(L::OUT_L), module, Kiste::L_OUTPUT));
+		addOutput(createOutputCentered<PJ301MPort>(P(L::OUT_R), module, Kiste::R_OUTPUT));
 	}
 
-	void lamps(const float* f, int id, int n, Kiste* module) {
-		gui::LampRow* lr = createParam<gui::LampRow>(Vec(), module, id);
-		lr->place(f, n);
-		lr->accent = ACC;
-		addParam(lr);
+	void tabs(const float* f, int id, std::vector<std::string> names, Kiste* module) {
+		Tabs* t = createParam<Tabs>(Vec(), module, id);
+		t->box.pos = mm2px(Vec(f[0], f[1]));
+		t->box.size = mm2px(Vec(f[2], f[3]));
+		t->names = names;
+		addParam(t);
 	}
 	void field(const float* f, int id, int n, const std::string& title, std::function<std::string(int)> name, Kiste* module) {
 		genra_look::ParamField* pf = createParam<genra_look::ParamField>(Vec(), module, id);

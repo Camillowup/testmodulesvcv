@@ -1,7 +1,7 @@
 {
   "slug": "GenraKiste",
   "name": "GENRA Kiste",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "license": "GPL-3.0-only",
   "brand": "Genra",
   "author": "Bastian Ofner",
@@ -16,7 +16,7 @@
     {
       "slug": "Kiste",
       "name": "KISTE",
-      "description": "A crate digger: pulls a record from the Internet Archive or your own music folder (genre, decade), finds a good loop of 1, 2 or 4 bars (groove, break, music) and plays it in time with GENRA or the clock. Drum triggers from the record, its kick, snare and hat as one-shots, a DJ isolator with kills, vinyl noise.",
+      "description": "A crate digger: pulls a record from the Internet Archive or your own music folder (genre, decade), finds a good loop of 1, 2 or 4 bars (groove, break, music) and plays it in time with GENRA or the clock. 8 pads keep the loops you like (in the patch, or as WAV), a DJ isolator with kills, COLOR (filter, drive, crush, punch), vinyl noise.",
       "tags": ["Sampler", "Sequencer"]
     }
   ]

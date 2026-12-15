@@ -53,16 +53,59 @@ static std::string lower(std::string s) {
 	return s;
 }
 
-/** The whole file (UTF-8 path; on Windows through the wide API, so folders like "Äthiopien" work). */
-static bool readFile(const std::string& path, std::vector<uint8_t>& data) {
+std::FILE* openUtf8(const std::string& path, const char* mode) {
 #ifdef _WIN32
-	int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-	std::wstring w(n > 0 ? n : 1, L'\0');
-	MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], n);
-	FILE* f = _wfopen(w.c_str(), L"rb");
+	auto wide = [](const std::string& u) {
+		int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(), -1, nullptr, 0);
+		std::wstring w(n > 0 ? n : 1, L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, u.c_str(), -1, &w[0], n);
+		return w;
+	};
+	return _wfopen(wide(path).c_str(), wide(mode).c_str());
 #else
-	FILE* f = std::fopen(path.c_str(), "rb");
+	return std::fopen(path.c_str(), mode);
 #endif
+}
+
+bool writeWav(const std::string& path, const Audio& a, size_t from, size_t to, int bits) {
+	to = std::min(to, a.frames());
+	if (to <= from)
+		return false;
+	FILE* f = openUtf8(path, "wb");
+	if (!f)
+		return false;
+	uint32_t n = (uint32_t) (to - from), sr = (uint32_t) std::lround(a.sr), bps = bits == 32 ? 4 : 3;
+	uint32_t bytes = n * 2 * bps;
+	auto w32 = [&](uint32_t v) { unsigned char b[4] = {(unsigned char) v, (unsigned char) (v >> 8), (unsigned char) (v >> 16), (unsigned char) (v >> 24)}; std::fwrite(b, 1, 4, f); };
+	auto w16 = [&](uint16_t v) { unsigned char b[2] = {(unsigned char) v, (unsigned char) (v >> 8)}; std::fwrite(b, 1, 2, f); };
+	std::fwrite("RIFF", 1, 4, f), w32(36 + bytes), std::fwrite("WAVEfmt ", 1, 8, f);
+	w32(16), w16(bits == 32 ? 3 : 1), w16(2), w32(sr), w32(sr * 2 * bps), w16((uint16_t) (2 * bps)), w16((uint16_t) bits);
+	std::fwrite("data", 1, 4, f), w32(bytes);
+	std::vector<unsigned char> buf;
+	buf.reserve((size_t) n * 2 * bps);
+	for (size_t i = from; i < to; i++)
+		for (int c = 0; c < 2; c++) {
+			float v = a.at(c, i);
+			if (!std::isfinite(v))
+				v = 0.f;
+			if (bits == 32) {
+				uint32_t u;
+				std::memcpy(&u, &v, 4);
+				for (int k = 0; k < 4; k++)
+					buf.push_back((unsigned char) (u >> (8 * k)));
+			} else {
+				int32_t q = (int32_t) std::lround(std::max(-1.f, std::min(1.f, v)) * 8388607.f);
+				for (int k = 0; k < 3; k++)
+					buf.push_back((unsigned char) (q >> (8 * k)));
+			}
+		}
+	bool ok = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
+	return std::fclose(f) == 0 && ok;
+}
+
+/** The whole file. */
+static bool readFile(const std::string& path, std::vector<uint8_t>& data) {
+	FILE* f = openUtf8(path, "rb");
 	if (!f)
 		return false;
 	std::fseek(f, 0, SEEK_END);

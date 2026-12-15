@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // KISTE's crates: see KisteSource.hpp.
 #include "KisteSource.hpp"
+#include "KisteTags.hpp"
 #include <fstream>
 #include <sstream>
 
@@ -106,6 +107,37 @@ static bool hasWord(const std::string& hay, const std::string& w) {
 		p++;
 	}
 	return false;
+}
+
+int genreOfText(const std::string& text) {
+	std::string s = lower(text);
+	const auto& gw = genreWords();
+	size_t bestPos = std::string::npos;
+	int best = 0;
+	for (int g = 1; g < NUM_GENRES; g++)
+		for (const std::string& w : gw[g]) {
+			size_t p = s.find(w);
+			if (p != std::string::npos && hasWord(s.substr(p > 0 ? p - 1 : 0, w.size() + 2), w) && (bestPos == std::string::npos || p < bestPos))
+				bestPos = p, best = g;
+		}
+	return best;
+}
+
+int decadeOfYear(int year) { return year >= 1900 && year <= 2029 ? std::max(1, std::min(NUM_DECADES - 1, (year - 1890) / 10)) : 0; }
+
+void classifyFile(const std::string& path, int8_t& genre, int8_t& decade) {
+	classify(path, genre, decade);
+	if (lower(system::getExtension(path)) != ".mp3")
+		return;
+	Tags t;
+	if (!readTags(path, t))
+		return;
+	int g = genreOfText(t.genre);
+	if (g)
+		genre = (int8_t) g;
+	int d = decadeOfYear(t.year);
+	if (d)
+		decade = (int8_t) d;
 }
 
 void classify(const std::string& path, int8_t& genre, int8_t& decade) {
@@ -349,7 +381,7 @@ void LocalIndex::start(const std::string& dir, bool fresh) {
 }
 
 void LocalIndex::run(std::string dir, bool fresh) {
-	// the index on disk: "ROOT\t<dir>", then "F\t<genre>\t<decade>\t<path>" and "D\t<dir>" for each folder finished,
+	// the index on disk: "KISTE2\t<dir>", then "F\t<genre>\t<decade>\t<path>" and "D\t<dir>" for each folder finished,
 	// "DONE" at the end. A scan that stopped goes on: folders marked D are not read again.
 	std::set<std::string> doneDirs;
 	bool finished = false;
@@ -359,7 +391,7 @@ void LocalIndex::run(std::string dir, bool fresh) {
 		std::string line;
 		bool same = false;
 		if (std::getline(in, line))
-			same = line == "ROOT\t" + dir;
+			same = line == "KISTE2\t" + dir; // (2.1: with the tags; an older index is scanned again)
 		while (same && std::getline(in, line)) {
 			if (line.size() > 2 && line[0] == 'F' && line[1] == '\t') {
 				std::stringstream ss(line.substr(2));
@@ -390,7 +422,7 @@ void LocalIndex::run(std::string dir, bool fresh) {
 	std::ofstream out;
 	if (fresh || (found.empty() && doneDirs.empty())) {
 		out.open(indexPath(), std::ios::trunc);
-		out << "ROOT\t" << dir << "\n";
+		out << "KISTE2\t" << dir << "\n";
 	} else
 		out.open(indexPath(), std::ios::app);
 	// depth first; a folder is marked done after all below it
@@ -413,7 +445,7 @@ void LocalIndex::run(std::string dir, bool fresh) {
 			} else if (isAudioFile(e)) {
 				Entry en;
 				en.path = e;
-				classify(e, en.genre, en.decade);
+				classifyFile(e, en.genre, en.decade); // the MP3's tags first, else folder and file names
 				batch.push_back(en);
 			}
 		}

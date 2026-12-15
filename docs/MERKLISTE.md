@@ -61,7 +61,11 @@ Genra-for-Vcv **umbau** `shared/src` (wie GENRA CHOP/TECHNO, sonst passt der Lin
 - 2.0.0 gebaut (Test): in Rack prüfen – NEXT mit ARCHIVE (Internet Archive) und LOCAL (Musikordner, Scan), Filter
   lockern, Loop-Suche GROOVE/BREAK/MUSIC/ANY, LOOP/BACK/KEEP, Follow GENRA (Tempo, BARS, Start/Stop) und CLOCK,
   STRETCH/REPITCH/SLICE/FREE, Drum-Trigger und One-Shots, Isolator mit Kills, VINYL, GATE/RETRIG, Display, Plattenteller.
-- Noch nicht: Tags (ID3/FLAC) lesen, Groove ans Hauptmodul (Merkliste), Stems mit KI, Filter COUNTRY.
+- 2.0.0: Loops klingen laut Bastian recht gut (15.12.).
+- 2.1.0 gebaut (Test): PADS (8, im Patch gespeichert, WAV roh/wie gehört nach KEEP\Loops), COLOR (FILTER, DRIVE,
+  CRUSH, PUNCH), ID3-Tags, FIND/SYNC als Tabs, Drum-Erkennung raus; 39 HP (Entwurf 7c). In Rack prüfen.
+- Später: KISTE ins Plugin GENRA CHOP umziehen (nach erfolgreichem Test), Loop als Chop-Sample an GENRA CHOP (Akkorde
+  und Tonart dort), Groove ans Hauptmodul, Stems mit KI, Filter COUNTRY, FLAC-Tags.
 
 ## GENRA KRATZ VCV (eigenes Test-Plugin in `genra-kratz/`, seit 24. Nov. 2026)
 Scratch-Modul KRATZ (24 HP, Look von GENRA TECHNO). Bleibt einzeln, bis es funktioniert; dann Umzug ins Plugin

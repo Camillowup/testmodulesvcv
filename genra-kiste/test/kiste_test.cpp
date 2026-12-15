@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // KISTE's engine on its own (no Rack): a made-up record of known tempo – chords only, then a drum break, then the full
 // groove – goes through the analysis; tempo, downbeats, FIND and the drum hits are checked, then STRETCH renders.
-//   g++ -O2 -std=c++11 -Idep -Isrc test/kiste_test.cpp src/kiste/KisteDsp.cpp -o kiste_test && ./kiste_test check
+//   g++ -O2 -std=c++11 -Idep -Isrc test/kiste_test.cpp src/kiste/KisteDsp.cpp src/kiste/KisteTags.cpp -o kiste_test
+//   ./kiste_test check
 //   ./kiste_test file.mp3        (analyse a real record, writes the loops as WAV next to it: loop_groove.wav …)
 #include "../src/kiste/KisteDsp.hpp"
+#include "../src/kiste/KisteTags.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -238,6 +240,93 @@ int main(int argc, char** argv) {
 				eIn += x * x, eOut += l * l;
 		}
 		CHECK(std::fabs(eOut / eIn - 1) < 0.05, "flat EQ changes the level %.3f", eOut / eIn);
+	}
+	// COLOR: the filter's two sides, no NaN, levels kept in bounds
+	{
+		auto run = [](float freq, float fil, float drv, float cr, float pu, double& peak) {
+			Color col;
+			col.setup(44100);
+			double eIn = 0, eOut = 0;
+			peak = 0;
+			for (int i = 0; i < 88200; i++) {
+				float x = 0.5f * std::sin(2 * M_PI * freq * i / 44100.0), l = x, r = x;
+				col.process(l, r, fil, drv, cr, pu);
+				if (!std::isfinite(l))
+					return -1.0;
+				if (i > 44100)
+					eIn += x * x, eOut += l * l, peak = std::max(peak, (double) std::fabs(l));
+			}
+			return eOut / eIn;
+		};
+		double pk;
+		double flat = run(1000, 0.5f, 0, 0, 0, pk);
+		CHECK(std::fabs(flat - 1) < 0.02, "FILTER in the middle changes the level %.3f", flat);
+		double lp = run(6000, 0.1f, 0, 0, 0, pk);
+		CHECK(lp >= 0 && lp < 0.05, "low pass leaves %.3f of 6 kHz", lp);
+		double hp = run(60, 0.9f, 0, 0, 0, pk);
+		CHECK(hp >= 0 && hp < 0.05, "high pass leaves %.3f of 60 Hz", hp);
+		double dr = run(200, 0.5f, 1.f, 0, 0, pk);
+		CHECK(dr > 0.2 && dr < 3 && pk < 1.5, "DRIVE level %.3f peak %.3f", dr, pk);
+		double cr = run(200, 0.5f, 0, 1.f, 0, pk);
+		CHECK(cr > 0.1 && cr < 3, "CRUSH level %.3f", cr);
+		double pu = run(200, 0.5f, 0, 0, 1.f, pk);
+		CHECK(pu > 0.2 && pu < 4 && pk <= 1.0, "PUNCH level %.3f peak %.3f", pu, pk);
+		std::printf("COLOR: flat %.3f, LP %.4f, HP %.4f, drive %.2f, crush %.2f, punch %.2f\n", flat, lp, hp, dr, cr, pu);
+	}
+	// writeWav and back: 24 bit and float
+	{
+		Audio a;
+		a.sr = 48000.f;
+		for (int i = 0; i < 6000; i++)
+			a.L.push_back(0.5f * std::sin(i * 0.01f)), a.R.push_back(-0.25f);
+		for (int bits : {24, 32}) {
+			std::string path = bits == 24 ? "kiste_test_24.wav" : "kiste_test_32.wav";
+			CHECK(writeWav(path, a, 0, a.frames(), bits), "writeWav %d", bits);
+			Audio b;
+			std::string err;
+			CHECK(decodeFile(path, b, err) && b.frames() == a.frames() && b.sr == 48000.f, "read back %d: %s", bits, err.c_str());
+			if (b.frames() == a.frames())
+				CHECK(std::fabs(b.L[1234] - a.L[1234]) < 1e-4f && std::fabs(b.R[10] + 0.25f) < 1e-4f, "WAV %d differs", bits);
+			std::remove(path.c_str());
+		}
+	}
+	// MP3 tags: an ID3v2.3 tag (artist in UTF-16, a numbered genre, a picture to skip) and an ID3v1 at the end
+	{
+		std::vector<unsigned char> f;
+		auto frame = [&](const char* id, const std::vector<unsigned char>& body) {
+			f.insert(f.end(), id, id + 4);
+			uint32_t n = (uint32_t) body.size();
+			f.push_back((unsigned char) (n >> 24)), f.push_back((unsigned char) (n >> 16)), f.push_back((unsigned char) (n >> 8)),
+			    f.push_back((unsigned char) n);
+			f.push_back(0), f.push_back(0);
+			f.insert(f.end(), body.begin(), body.end());
+		};
+		std::vector<unsigned char> art = {1, 0xFF, 0xFE};
+		for (const char* c = "M\xE4rz"; *c; c++)
+			art.push_back((unsigned char) *c), art.push_back(0);
+		frame("TPE1", art);
+		frame("APIC", std::vector<unsigned char>(5000, 7));
+		std::string title = "Cissy Strut";
+		std::vector<unsigned char> tt = {0};
+		tt.insert(tt.end(), title.begin(), title.end());
+		frame("TIT2", tt);
+		frame("TCON", {0, '(', '4', '2', ')'});
+		frame("TYER", {0, '1', '9', '6', '9'});
+		uint32_t size = (uint32_t) f.size();
+		std::vector<unsigned char> head = {'I', 'D', '3', 3, 0, 0, (unsigned char) ((size >> 21) & 0x7F),
+		                                   (unsigned char) ((size >> 14) & 0x7F), (unsigned char) ((size >> 7) & 0x7F),
+		                                   (unsigned char) (size & 0x7F)};
+		f.insert(f.begin(), head.begin(), head.end());
+		for (int i = 0; i < 2000; i++)
+			f.push_back(0xFF);
+		FILE* o = std::fopen("kiste_tags.mp3", "wb");
+		std::fwrite(f.data(), 1, f.size(), o);
+		std::fclose(o);
+		Tags t;
+		bool ok = readTags("kiste_tags.mp3", t);
+		std::printf("tags: [%s] [%s] [%s] %d\n", t.artist.c_str(), t.title.c_str(), t.genre.c_str(), t.year);
+		CHECK(ok && t.artist == "M\xC3\xA4rz" && t.title == "Cissy Strut" && t.genre == "Soul" && t.year == 1969, "ID3v2 tags");
+		std::remove("kiste_tags.mp3");
 	}
 	if (fails)
 		std::printf("%d checks failed\n", fails);

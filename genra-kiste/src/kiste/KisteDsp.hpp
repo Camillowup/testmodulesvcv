@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
@@ -28,6 +29,12 @@ struct Audio {
 	size_t frames() const { return L.size(); }
 	float at(int ch, size_t i) const { return (ch == 1 && !R.empty()) ? R[i] : L[i]; }
 };
+
+/** fopen with a UTF-8 path (on Windows through the wide API, so folders like "Äthiopien" work). */
+std::FILE* openUtf8(const std::string& path, const char* mode);
+
+/** A WAV file (stereo; bits 24: PCM, 32: float) of the frames from..to. */
+bool writeWav(const std::string& path, const Audio& a, size_t from, size_t to, int bits);
 
 /** MP3, FLAC or WAV (by the file's first bytes; the extension as a hint). At most maxSeconds. */
 bool decodeFile(const std::string& path, Audio& out, std::string& err, double maxSeconds = 900.0);
@@ -203,6 +210,126 @@ struct Vinyl {
 			float cl = clickF[c].process(click[c]);
 			click[c] *= 0.6f;
 			*x[c] += hiss + cl;
+		}
+	}
+};
+
+// ------------------------------------------------------------------------------------------------ COLOR
+/** The state-variable filter of Andrew Simper (TPT): low and high pass at once, stable while it moves. */
+struct Svf {
+	float ic1 = 0.f, ic2 = 0.f;
+	void reset() { ic1 = ic2 = 0.f; }
+	inline void process(float x, float g, float k, float& lp, float& hp) {
+		float a1 = 1.f / (1.f + g * (g + k)), a2 = g * a1, a3 = g * a2;
+		float v3 = x - ic2;
+		float v1 = a1 * ic1 + a2 * v3;
+		float v2 = ic2 + a2 * ic1 + a3 * v3;
+		ic1 = 2.f * v1 - ic1;
+		ic2 = 2.f * v2 - ic2;
+		lp = v2;
+		hp = x - k * v1 - v2;
+	}
+};
+
+/** FILTER (DJ: left low pass, right high pass, the middle off), DRIVE (tape), CRUSH (old samplers), PUNCH (compressor).
+ *  Knobs 0..1; FILTER 0.5 and the others 0 do nothing. Stereo, samples about ±1. */
+struct Color {
+	float sr = 0.f;
+	Svf svf[2];
+	float fx = 0.5f, fg = 0.f, fk = 1.4f; // the filter, smoothed
+	float filterMix = 0.f;
+	// CRUSH
+	double holdPh = 0.0;
+	float held[2] = {0.f, 0.f};
+	Biquad smooth[2][2];
+	float smoothFor = -1.f;
+	// PUNCH
+	float env = 0.f, gr = 1.f;
+	void setup(float sampleRate) {
+		if (sampleRate == sr)
+			return;
+		sr = sampleRate;
+		for (auto& f : svf)
+			f.reset();
+		smoothFor = -1.f;
+	}
+	void process(float& l, float& r, float filter, float drive, float crush, float punch) {
+		float* x[2] = {&l, &r};
+		// ---- FILTER
+		fx += (filter - fx) * (1.f - std::exp(-1.f / (0.01f * sr)));
+		float d = fx - 0.5f;
+		if (std::fabs(d) > 0.01f) {
+			bool high = d > 0.f;
+			float t = std::min(1.f, (std::fabs(d) - 0.01f) / 0.49f);
+			// low pass from 20 kHz down to 120 Hz, high pass from 20 Hz up to 4 kHz (exponential)
+			float fc = high ? 20.f * std::pow(200.f, t) : 20000.f * std::pow(120.f / 20000.f, t);
+			fc = std::min(fc, sr * 0.45f);
+			float g = std::tan((float) M_PI * fc / sr);
+			float k = 1.4f - 0.9f * std::min(1.f, t * 1.5f); // more resonance the further it goes
+			for (int c = 0; c < 2; c++) {
+				float lp, hp;
+				svf[c].process(*x[c], g, k, lp, hp);
+				float y = high ? hp : lp;
+				// fade in over the first bit of the turn, so leaving the middle does not click
+				float w = std::min(1.f, (std::fabs(d) - 0.01f) / 0.03f);
+				*x[c] = *x[c] + (y - *x[c]) * w;
+			}
+		} else {
+			for (int c = 0; c < 2; c++) {
+				float lp, hp;
+				svf[c].process(*x[c], 1.f, 1.4f, lp, hp); // keep the filter warm
+			}
+		}
+		// ---- DRIVE: tape-like saturation, the level stays about where it was
+		if (drive > 0.002f) {
+			float g = 1.f + 9.f * drive * drive;
+			float comp = 0.3f / std::tanh(0.3f * g);
+			for (int c = 0; c < 2; c++) {
+				float v = *x[c] * g;
+				float y = std::tanh(v);
+				*x[c] = *x[c] + (y * comp - *x[c]) * std::min(1.f, drive * 4.f);
+			}
+		}
+		// ---- CRUSH: fewer bits, a lower rate (no anti-aliasing: that is the sound), MPC60 .. SP-1200 .. broken
+		if (crush > 0.002f) {
+			float bits = 16.f - 12.f * std::pow(crush, 1.2f);
+			float rate = crush < 0.5f ? sr + (26040.f - sr) * (crush / 0.5f) : 26040.f * std::pow(4000.f / 26040.f, (crush - 0.5f) / 0.5f);
+			rate = std::min(rate, sr);
+			float steps = std::pow(2.f, bits - 1.f);
+			holdPh += rate / sr;
+			if (holdPh >= 1.0) {
+				holdPh -= std::floor(holdPh);
+				for (int c = 0; c < 2; c++)
+					held[c] = std::round(*x[c] * steps) / steps;
+			}
+			// the old samplers' output filter, softened
+			float fc = std::min(sr * 0.45f, rate * 0.48f);
+			if (std::fabs(fc - smoothFor) > 1.f) {
+				smoothFor = fc;
+				for (int c = 0; c < 2; c++)
+					smooth[c][0].lp(fc, sr, 0.54), smooth[c][1].lp(fc, sr, 1.31);
+			}
+			float mix = std::min(1.f, crush * 6.f);
+			for (int c = 0; c < 2; c++) {
+				float y = smooth[c][1].process(smooth[c][0].process(held[c]));
+				*x[c] = *x[c] + (y - *x[c]) * mix;
+			}
+		}
+		// ---- PUNCH: a compressor that lets the attack through (10 ms) and holds the loop together
+		if (punch > 0.002f) {
+			float lvl = std::max(std::fabs(l), std::fabs(r));
+			float aAtt = 1.f - std::exp(-1.f / (0.010f * sr)), aRel = 1.f - std::exp(-1.f / (0.120f * sr));
+			env += (lvl - env) * (lvl > env ? aAtt : aRel);
+			float thrDb = -4.f - 26.f * punch, ratio = 1.f + 5.f * punch;
+			float eDb = 20.f * std::log10(env + 1e-6f);
+			float over = eDb - thrDb;
+			float redDb = over > 0.f ? over * (1.f - 1.f / ratio) : 0.f;
+			float makeDb = -thrDb * (1.f - 1.f / ratio) * 0.75f;
+			float target = std::pow(10.f, (makeDb - redDb) / 20.f);
+			gr += (target - gr) * (1.f - std::exp(-1.f / (0.002f * sr)));
+			l *= gr, r *= gr;
+			// a soft ceiling after the makeup
+			l = std::tanh(l), r = std::tanh(r);
 		}
 	}
 };

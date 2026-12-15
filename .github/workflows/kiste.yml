@@ -49,9 +49,9 @@ jobs:
             make zip tar zstd sed
             mingw-w64-x86_64-gcc
 
-      - name: "Engine test (a made-up record: tempo, downbeats, GROOVE / BREAK / MUSIC, drums, STRETCH, isolator)"
+      - name: "Engine test (a made-up record: tempo, downbeats, GROOVE / BREAK / MUSIC, STRETCH, isolator, COLOR, WAV, tags)"
         run: |
-          g++ -O2 -std=c++11 -Idep -Isrc test/kiste_test.cpp src/kiste/KisteDsp.cpp -o kiste_test.exe
+          g++ -O2 -std=c++11 -Idep -Isrc test/kiste_test.cpp src/kiste/KisteDsp.cpp src/kiste/KisteTags.cpp -o kiste_test.exe
           ./kiste_test.exe check
 
       - name: Build plugin GENRA Kiste
