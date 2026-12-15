@@ -72,13 +72,24 @@ struct LR4 {
 };
 
 // ------------------------------------------------------------------------------------------------ analysis
-enum Find { F_GROOVE, F_BREAK, F_MUSIC, F_ANY, NUM_FIND };
+enum Find { F_GROOVE, F_BREAK, F_MUSIC, F_ANY, F_VOCAL, F_NODRUMS, F_BASS, NUM_FIND };
 enum Drum { D_KICK, D_SNARE, D_HAT, NUM_DRUMS };
 
 struct Place {
 	int beat = 0;      // the first beat (a downbeat)
 	float score = 0.f;
 };
+
+/** A part of the song (verse, chorus …): bars [startBar, endBar) of Analysis::barBeat; parts alike share a label. */
+struct Part {
+	int startBar = 0, endBar = 0;
+	int label = 0; // 0: A, 1: B …
+};
+
+/** Note names, and the name of a chord or key: 0..11 major, 12..23 minor (C, C#, D, Eb … B). */
+extern const char* const NOTE_NAMES[12];
+std::string chordName(int c);  // "Am", "Eb"; "" for -1
+std::string keyName(int k);    // "A MIN", "EB MAJ"; "" for -1
 
 struct Analysis {
 	int hop = 512;
@@ -94,6 +105,20 @@ struct Analysis {
 	float globalE = 1e-9f;
 	bool ok = false;
 	double hopOf(double samplePos) const { return samplePos / hop; }
+	// ---- the song's form and harmony (2.2; for the display now, for GENRA CHOP later)
+	std::vector<int> barBeat;             // the first beat of each whole bar (downbeats with 4 beats after them)
+	std::vector<std::vector<float>> barChroma; // per bar: the 12 pitch classes (sum 1)
+	std::vector<int> barChord;            // per bar: chord (see chordName), -1 none
+	int key = -1;                         // see keyName
+	std::vector<Part> parts;
+	int chorusLabel = -1;                 // the label that is likely the chorus (a guess), -1 none
+	int partCount() const { return (int) parts.size(); }
+	/** The bar holding the beat b (the last bar starting at or before it), -1 none. */
+	int barOfBeat(int b) const;
+	/** The part holding the beat b, -1 none. */
+	int partOfBeat(int b) const;
+	/** The bar at a source position (samples), -1 none. */
+	int barAt(double samplePos) const;
 };
 
 inline int barsIndex(int bars) { return bars >= 4 ? 2 : bars == 2 ? 1 : 0; }
@@ -122,6 +147,8 @@ struct Loop {
 	double start() const { return beatPos.front(); }
 	double end() const { return beatPos.back(); }
 	double length() const { return end() - start(); }
+	/** The loop's own tempo at the source's sample rate. */
+	double bpm(double sr) const { return length() > 1 ? 60.0 * sr * 4.0 * bars / length() : 100.0; }
 	/** The source position at p 16ths into the loop (0 .. 16 * bars); offset in beats (START). */
 	double srcAt(double p, double offsetBeats) const {
 		int n = (int) beatPos.size() - 1;
@@ -137,6 +164,11 @@ struct Loop {
 };
 
 bool makeLoop(const Analysis& an, int beat, int bars, Loop& out);
+/** A loop of `bars` bars starting at the record's beat `beat`, the record read at `tf` times its tempo: 0.5 (half time:
+ *  a loop beat is two of the record's), 1, 2 (double time: a loop beat is half of one). */
+bool makeLoopT(const Analysis& an, int beat, int bars, float tf, Loop& out);
+/** The tempo reading (0.5, 1, 2) that brings the record nearest to `target` BPM (1 without a target). */
+float autoTempo(float recordBpm, float target);
 
 /** Cubic (Hermite) read of the source at a fractional position; 0 outside. */
 inline float readAt(const std::vector<float>& v, double pos) {
@@ -241,8 +273,8 @@ struct Color {
 	// CRUSH
 	double holdPh = 0.0;
 	float held[2] = {0.f, 0.f};
-	Biquad smooth[2][2];
-	float smoothFor = -1.f;
+	Biquad smooth[2][2], pre[2][2], low[2];
+	float smoothFor = -1.f, lowFor = -1.f;
 	// PUNCH
 	float env = 0.f, gr = 1.f;
 	void setup(float sampleRate) {
@@ -251,7 +283,7 @@ struct Color {
 		sr = sampleRate;
 		for (auto& f : svf)
 			f.reset();
-		smoothFor = -1.f;
+		smoothFor = -1.f, lowFor = -1.f;
 	}
 	void process(float& l, float& r, float filter, float drive, float crush, float punch) {
 		float* x[2] = {&l, &r};
@@ -290,29 +322,45 @@ struct Color {
 				*x[c] = *x[c] + (y * comp - *x[c]) * std::min(1.f, drive * 4.f);
 			}
 		}
-		// ---- CRUSH: fewer bits, a lower rate (no anti-aliasing: that is the sound), MPC60 .. SP-1200 .. broken
+		// ---- CRUSH (2.2, warmer): like the old samplers - a filter before the lower rate (fewer mirrored highs), fewer
+		// bits, the output filter after it, a little saturation, and the low end kept, so it gets darker and grittier
+		// instead of thin. 0..0.5: 16 bit 44 kHz .. 12 bit 26 kHz (SP-1200), 0.5..1: down to 7 bit 9 kHz.
 		if (crush > 0.002f) {
-			float bits = 16.f - 12.f * std::pow(crush, 1.2f);
-			float rate = crush < 0.5f ? sr + (26040.f - sr) * (crush / 0.5f) : 26040.f * std::pow(4000.f / 26040.f, (crush - 0.5f) / 0.5f);
+			float bits = crush < 0.5f ? 16.f - 4.f * (crush / 0.5f) : 12.f - 5.f * ((crush - 0.5f) / 0.5f);
+			float rate = crush < 0.5f ? sr + (26040.f - sr) * (crush / 0.5f) : 26040.f * std::pow(9000.f / 26040.f, (crush - 0.5f) / 0.5f);
 			rate = std::min(rate, sr);
+			float fc = std::min(sr * 0.45f, rate * 0.42f);
+			if (std::fabs(fc - smoothFor) > 1.f) {
+				smoothFor = fc;
+				for (int c = 0; c < 2; c++) {
+					pre[c][0].lp(fc, sr, 0.54), pre[c][1].lp(fc, sr, 1.31);
+					smooth[c][0].lp(fc * 0.9f, sr, 0.54), smooth[c][1].lp(fc * 0.9f, sr, 1.31);
+				}
+			}
+			if (lowFor != sr) {
+				lowFor = sr;
+				for (int c = 0; c < 2; c++)
+					low[c].lp(140, sr);
+			}
 			float steps = std::pow(2.f, bits - 1.f);
+			float in[2];
+			for (int c = 0; c < 2; c++)
+				in[c] = pre[c][1].process(pre[c][0].process(*x[c]));
 			holdPh += rate / sr;
 			if (holdPh >= 1.0) {
 				holdPh -= std::floor(holdPh);
-				for (int c = 0; c < 2; c++)
-					held[c] = std::round(*x[c] * steps) / steps;
+				for (int c = 0; c < 2; c++) {
+					float v = std::tanh(in[c] * 1.3f) / 1.3f * 1.15f; // the converter's soft edge
+					held[c] = std::round(v * steps) / steps;
+				}
 			}
-			// the old samplers' output filter, softened
-			float fc = std::min(sr * 0.45f, rate * 0.48f);
-			if (std::fabs(fc - smoothFor) > 1.f) {
-				smoothFor = fc;
-				for (int c = 0; c < 2; c++)
-					smooth[c][0].lp(fc, sr, 0.54), smooth[c][1].lp(fc, sr, 1.31);
-			}
-			float mix = std::min(1.f, crush * 6.f);
+			float mix = std::min(1.f, crush * 5.f);
+			float keep = 0.22f * std::min(1.f, crush * 2.f); // the dry low end under it
 			for (int c = 0; c < 2; c++) {
 				float y = smooth[c][1].process(smooth[c][0].process(held[c]));
-				*x[c] = *x[c] + (y - *x[c]) * mix;
+				float lo = low[c].process(*x[c]);
+				float wet = y + lo * keep;
+				*x[c] = *x[c] + (wet - *x[c]) * mix;
 			}
 		}
 		// ---- PUNCH: a compressor that lets the attack through (10 ms) and holds the loop together

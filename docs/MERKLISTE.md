@@ -64,6 +64,10 @@ Genra-for-Vcv **umbau** `shared/src` (wie GENRA CHOP/TECHNO, sonst passt der Lin
 - 2.0.0: Loops klingen laut Bastian recht gut (15.12.).
 - 2.1.0 gebaut (Test): PADS (8, im Patch gespeichert, WAV roh/wie gehört nach KEEP\Loops), COLOR (FILTER, DRIVE,
   CRUSH, PUNCH), ID3-Tags, FIND/SYNC als Tabs, Drum-Erkennung raus; 39 HP (Entwurf 7c). In Rack prüfen.
+- 2.2.0 gebaut (Test, Entwurf 9): FIND-Liste mit VOCAL/NO DRUMS/BASS, Tempo-Lesart AUTO/½/1×/×2, BARS-Regler mit
+  PART (Song-Teile A B A …, Chorus geraten), POSITION (+ CV POS, BEAT/BAR im Display), REVERSE, Tonart + Akkorde im
+  Display (für CHOP später), Takt-Eins über Akkordwechsel, FOLDER ohne Neu-Scan (eigener Index pro Ordner), CRUSH
+  wärmer, feiner dehnen ab 25 %, Clear all pads. In Rack prüfen (v. a. Poppen bei grossen Sprüngen, PART an echten Songs).
 - Später: KISTE ins Plugin GENRA CHOP umziehen (nach erfolgreichem Test), Loop als Chop-Sample an GENRA CHOP (Akkorde
   und Tonart dort), Groove ans Hauptmodul, Stems mit KI, Filter COUNTRY, FLAC-Tags.
 

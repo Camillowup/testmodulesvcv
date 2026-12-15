@@ -14,6 +14,11 @@
 using namespace kiste;
 
 static int fails = 0;
+static std::string string_f(const Part& p) {
+	char b[32];
+	std::snprintf(b, sizeof b, "%c%d ", 'A' + p.label, p.endBar - p.startBar);
+	return b;
+}
 #define CHECK(c, ...)                                                                                                  \
 	do {                                                                                                               \
 		if (!(c)) {                                                                                                    \
@@ -112,6 +117,63 @@ static Audio playRepitch(const Audio& a, const Loop& lp, float bpm, int repeats)
 	return o;
 }
 
+// a made-up song: A (C major, drums) B (A minor, louder, bass) A B A, 8 bars each, at 100 BPM
+static Audio makeSong() {
+	Audio a;
+	a.sr = 44100.f;
+	const float bpm = 100.f;
+	double beat = 60.0 / bpm * a.sr, off = 0.21 * a.sr;
+	const int bars = 40;
+	size_t n = (size_t) (off + beat * 4 * bars + a.sr);
+	a.L.assign(n, 0.f);
+	a.R.assign(n, 0.f);
+	std::mt19937 rng(9);
+	std::normal_distribution<float> g(0.f, 1.f);
+	auto add = [&](double at, int len, std::function<float(int)> f) {
+		for (int i = 0; i < len; i++) {
+			size_t k = (size_t) at + i;
+			if (k < n) {
+				float v = f(i);
+				a.L[k] += v, a.R[k] += v;
+			}
+		}
+	};
+	for (int bar = 0; bar < bars; bar++) {
+		bool b = (bar / 8) % 2 == 1;
+		for (int st = 0; st < 16; st++) {
+			double t = off + (bar * 16 + st) * beat / 4;
+			if (st == 0 || st == 8 || (b && st == 10))
+				add(t, 9000, [&](int i) {
+					return 0.8f * std::exp(-i / 2200.f) * std::sin(2 * M_PI * (50 + 80 * std::exp(-i / 400.f)) * i / 44100.f);
+				});
+			if (st == 4 || st == 12)
+				add(t, 7000, [&](int i) { return (b ? 0.5f : 0.3f) * std::exp(-i / 1500.f) * g(rng); });
+			if (st % 2 == 0) {
+				float x1 = 0;
+				add(t, 2000, [&](int i) {
+					float w = g(rng), hp = w - x1;
+					x1 = w;
+					return 0.12f * std::exp(-i / 300.f) * hp;
+				});
+			}
+		}
+		double t = off + bar * 4 * beat;
+		// C E G  or  A C E (with two harmonics), held over the bar
+		const float cMaj[3] = {261.63f, 329.63f, 392.f}, aMin[3] = {220.f, 261.63f, 329.63f};
+		const float* fr = b ? aMin : cMaj;
+		float amp = b ? 0.09f : 0.06f;
+		add(t, (int) (beat * 4), [&](int i) {
+			float e = std::min(1.f, i / 1500.f) * amp, v = 0;
+			for (int k = 0; k < 3; k++)
+				v += std::sin(2 * M_PI * fr[k] * i / 44100.f) + 0.4f * std::sin(4 * M_PI * fr[k] * i / 44100.f);
+			return e * v;
+		});
+		if (b) // a bass on A
+			add(t, (int) (beat * 4), [&](int i) { return 0.25f * std::min(1.f, i / 800.f) * std::sin(2 * M_PI * 55.f * i / 44100.f); });
+	}
+	return a;
+}
+
 int main(int argc, char** argv) {
 	if (argc > 1 && std::string(argv[1]) != "check") {
 		Audio a;
@@ -123,8 +185,16 @@ int main(int argc, char** argv) {
 		std::printf("%zu frames, %.0f Hz, %s\n", a.frames(), a.sr, a.R.empty() ? "mono" : "stereo");
 		Analysis an;
 		analyse(a, an);
-		std::printf("ok %d  BPM %.2f  beats %zu  downbeat phase %d\n", an.ok, an.bpm, an.beats.size(), an.downPhase);
-		const char* names[NUM_FIND] = {"groove", "break", "music", "any"};
+		std::printf("ok %d  BPM %.2f  beats %zu  downbeat phase %d  key %s\n", an.ok, an.bpm, an.beats.size(), an.downPhase,
+		            keyName(an.key).c_str());
+		std::printf("parts:");
+		for (const Part& p : an.parts)
+			std::printf(" %c%s(%d-%d)", 'A' + p.label, p.label == an.chorusLabel ? "*" : "", p.startBar, p.endBar);
+		std::printf("\nchords:");
+		for (int c : an.barChord)
+			std::printf(" %s", c < 0 ? "-" : chordName(c).c_str());
+		std::printf("\n");
+		const char* names[NUM_FIND] = {"groove", "break", "music", "any", "vocal", "nodrums", "bass"};
 		int bars = argc > 2 ? std::atoi(argv[2]) : 2;
 		for (int f = 0; f < NUM_FIND; f++) {
 			auto& pl = an.places[barsIndex(bars)][f];
@@ -327,6 +397,100 @@ int main(int argc, char** argv) {
 		std::printf("tags: [%s] [%s] [%s] %d\n", t.artist.c_str(), t.title.c_str(), t.genre.c_str(), t.year);
 		CHECK(ok && t.artist == "M\xC3\xA4rz" && t.title == "Cissy Strut" && t.genre == "Soul" && t.year == 1969, "ID3v2 tags");
 		std::remove("kiste_tags.mp3");
+	}
+	// ---- 2.2: the new FIND kinds, the song's parts, key and chords, the tempo reading
+	{
+		Audio a = makeRecord(96.f, 0.37 * 44100);
+		Analysis an;
+		analyse(a, an);
+		auto& nd = an.places[1][F_NODRUMS];
+		CHECK(!an.places[1][F_VOCAL].empty() && !an.places[1][F_BASS].empty(), "no VOCAL / BASS places");
+		CHECK(!nd.empty(), "no NO DRUMS place");
+		if (!nd.empty()) {
+			double bar = (an.beats[nd[0].beat] - 0.37 * 44100) / (4 * 60.0 / 96 * 44100);
+			std::printf("NO DRUMS at bar %.2f (%zu places)\n", bar, nd.size());
+			CHECK(bar < 6.1, "NO DRUMS not in the intro (bar %.2f)", bar);
+			for (const Place& p : nd)
+				CHECK((an.beats[p.beat] - 0.37 * 44100) / (4 * 60.0 / 96 * 44100) < 7.1, "NO DRUMS place with drums");
+		}
+		// the tempo reading: half time takes twice the record, double time half of it
+		Loop l1, lh, ld;
+		int b0 = an.places[1][F_GROOVE].empty() ? 40 : an.places[1][F_GROOVE][0].beat - 16;
+		CHECK(makeLoopT(an, b0, 1, 1.f, l1) && makeLoopT(an, b0, 1, 0.5f, lh) && makeLoopT(an, b0, 1, 2.f, ld), "makeLoopT");
+		if (l1.beatPos.size() == 5 && lh.beatPos.size() == 5 && ld.beatPos.size() == 5) {
+			double r1 = lh.length() / l1.length(), r2 = ld.length() / l1.length();
+			std::printf("tempo reading: half %.3f, double %.3f; loop BPM %.1f / %.1f / %.1f\n", r1, r2, l1.bpm(a.sr), lh.bpm(a.sr), ld.bpm(a.sr));
+			CHECK(std::fabs(r1 - 2) < 0.05 && std::fabs(r2 - 0.5) < 0.05, "tempo reading lengths %.3f %.3f", r1, r2);
+		}
+		CHECK(autoTempo(130, 80) == 0.5f && autoTempo(96, 92) == 1.f && autoTempo(65, 128) == 2.f && autoTempo(100, 0) == 1.f,
+		      "AUTO tempo reading");
+		// a big jump (130 -> 80) renders with the finer settings, clean and at length
+		Loop l2;
+		if (makeLoop(an, b0, 2, l2)) {
+			Audio st;
+			double outLen = l2.length() * 1.625;
+			CHECK(renderStretched(a, l2, 0, outLen, 0, st) && st.frames() == (size_t) std::llround(outLen), "big stretch");
+			bool bad = false;
+			for (float v : st.L)
+				if (!std::isfinite(v) || std::fabs(v) > 4.f)
+					bad = true;
+			CHECK(!bad, "big stretch: NaN or too loud");
+		}
+	}
+	{
+		Audio a = makeSong();
+		Analysis an;
+		analyse(a, an);
+		std::string form;
+		for (const Part& p : an.parts)
+			form += string_f(p);
+		std::printf("song: %.2f BPM, %zu bars, key %s, parts %s, chorus %c\n", an.bpm, an.barBeat.size(), keyName(an.key).c_str(),
+		            form.c_str(), an.chorusLabel < 0 ? '-' : 'A' + an.chorusLabel);
+		CHECK(an.ok, "song analysis");
+		CHECK(an.key == 0 || an.key == 12 + 9, "key %s (want C MAJ or A MIN)", keyName(an.key).c_str());
+		// the parts: changes near bars 8, 16, 24, 32; A B A B A
+		CHECK(an.parts.size() == 5, "%zu parts instead of 5", an.parts.size());
+		if (an.parts.size() == 5) {
+			int bar0 = an.barAt(0.21 * 44100 + 100) < 0 ? 0 : an.barAt(0.21 * 44100 + 100);
+			for (int i = 1; i < 5; i++)
+				CHECK(an.parts[i].startBar - bar0 == 8 * i, "part %d starts at bar %d", i, an.parts[i].startBar - bar0);
+			CHECK(an.parts[0].label == an.parts[2].label && an.parts[2].label == an.parts[4].label &&
+			          an.parts[1].label == an.parts[3].label && an.parts[0].label != an.parts[1].label,
+			      "labels not A B A B A");
+		}
+		// chords: C in A, Am in B
+		int okC = 0, okA = 0, nC = 0, nA = 0;
+		for (int b = 0; b < (int) an.barChord.size(); b++) {
+			double t = (an.beats[an.barBeat[b]] - 0.21 * 44100) / (4 * 60.0 / 100 * 44100);
+			int sec = (int) std::floor(t + 0.5) / 8;
+			if (sec < 0 || sec > 4)
+				continue;
+			if (sec % 2 == 0)
+				nC++, okC += an.barChord[b] == 0;
+			else
+				nA++, okA += an.barChord[b] == 12 + 9;
+		}
+		std::printf("chords: C %d of %d, Am %d of %d\n", okC, nC, okA, nA);
+		CHECK(okC >= nC * 0.8 && okA >= nA * 0.8, "chords C %d/%d Am %d/%d", okC, nC, okA, nA);
+	}
+	// CRUSH (2.2): darker, the low end kept
+	{
+		auto energy = [](float freq, float cr) {
+			Color col;
+			col.setup(44100);
+			double eIn = 0, eOut = 0;
+			for (int i = 0; i < 88200; i++) {
+				float x = 0.4f * std::sin(2 * M_PI * freq * i / 44100.0), l = x, r = x;
+				col.process(l, r, 0.5f, 0, cr, 0);
+				if (i > 44100)
+					eIn += x * x, eOut += l * l;
+			}
+			return eOut / eIn;
+		};
+		double lo = energy(80, 0.7f), hi = energy(7000, 0.7f), hiFull = energy(7000, 1.f);
+		std::printf("CRUSH 0.7: 80 Hz %.2f, 7 kHz %.3f; CRUSH 1: 7 kHz %.3f\n", lo, hi, hiFull);
+		CHECK(lo > 0.8 && lo < 1.7, "CRUSH loses the low end (%.2f)", lo);
+		CHECK(hi < lo * 0.5, "CRUSH not darker (7 kHz %.3f, 80 Hz %.3f)", hi, lo);
 	}
 	if (fails)
 		std::printf("%d checks failed\n", fails);

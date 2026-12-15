@@ -33,6 +33,7 @@ struct Meta {
 struct Query {
 	int genre = 0, decade = 0;
 	float rare = 0.f;
+	std::string folder; // LOCAL: only below this folder of the root ("A/B", '/' between; empty: all)
 };
 
 /** Which part of the filter had to go: 0 none, 1 the decade, 2 the genre too. */
@@ -63,10 +64,14 @@ struct LocalIndex {
 	void start(const std::string& dir, bool fresh);
 	void halt();
 	bool pick(const Query& q, std::mt19937& rng, std::string& path, int& loosen);
+	/** The folders below the root that hold music, one and two levels deep ("Punk", "Punk/UK"), sorted. */
+	std::vector<std::string> folders();
 	~LocalIndex() { halt(); }
 
   private:
 	std::thread th;
+	std::vector<std::string> folderCache; // guarded by mx
+	size_t folderCacheFor = (size_t) -1;
 	void run(std::string dir, bool fresh);
 };
 
@@ -80,6 +85,10 @@ int decadeOfYear(int year);
 /** Artist and title from a file name "Artist - Title". */
 void splitName(const std::string& path, std::string& artist, std::string& title);
 bool isAudioFile(const std::string& path);
+/** The path below `root`, '/' between the parts ("" if it is not below it). */
+std::string relPath(const std::string& root, const std::string& path);
+/** Where the index of a root folder is kept (each root its own, so switching back needs no scan). */
+std::string indexPathFor(const std::string& dir);
 std::string safeName(std::string s);
 
 } // namespace kiste

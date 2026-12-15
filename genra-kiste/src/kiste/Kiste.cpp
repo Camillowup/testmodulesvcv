@@ -6,7 +6,11 @@
 // else at the record's own tempo. SYNC: STRETCH / REPITCH / SLICE / FREE. The record's KICK / SNARE / HAT as triggers
 // out and as one-shots in (2.0; gone in 2.1), the DJ isolator with kills, VINYL. 2.1: 8 PADS keep loops (in the patch;
 // right-click: save again, clear, the loop as WAV raw or as heard), COLOR (FILTER, DRIVE, CRUSH, PUNCH), MP3 tags,
-// FIND and SYNC as tabs. Approved sketch: Project-2501/entwuerfe/kiste (Entwurf 7c).
+// FIND and SYNC as tabs. 2.2 (Entwurf 9): FIND as a list (+ VOCAL, NO DRUMS, BASS), the tempo reading AUTO / ½ / 1× / ×2,
+// BARS as a knob with PART (the song's parts, found by the analysis), POSITION (moves the loop through the song, on
+// beats or bars), REVERSE, FOLDER (a part of the local folder, no new scan; each root its own index), the key and the
+// chords in the display (for GENRA CHOP later), a warmer CRUSH, finer stretching for big jumps, CLEAR ALL PADS.
+// Approved sketch: Project-2501/entwuerfe/kiste/kiste_entwurf9.png.
 #include "../../genra/core/Family.hpp"
 #include "../../genra/Follow.hpp"
 #include "../../genra/ui/GenraUI.hpp"
@@ -31,10 +35,13 @@ namespace gui = genra_ui;
 static const NVGcolor ACC = nvgRGB(0x2e, 0xc4, 0xb6);
 static const NVGcolor SCREEN = nvgRGB(0x07, 0x08, 0x0a);
 
-static const char* const FIND_NAMES[NUM_FIND] = {"GROOVE", "BREAK", "MUSIC", "ANY"};
+static const char* const FIND_NAMES[NUM_FIND] = {"GROOVE", "BREAK", "MUSIC", "ANY", "VOCAL", "NO DRUMS", "BASS"};
 enum Sync { S_STRETCH, S_REPITCH, S_SLICE, S_FREE, NUM_SYNC };
 static const char* const SYNC_NAMES[NUM_SYNC] = {"STRETCH", "REPITCH", "SLICE", "FREE"};
-static const char* const BARS_NAMES[4] = {"FOLLOW", "1 BAR", "2 BARS", "4 BARS"};
+static const char* const BARS_NAMES[5] = {"FOLLOW", "1 BAR", "2 BARS", "4 BARS", "PART"};
+static const char* const TIME_NAMES[4] = {"AUTO", "½", "1×", "×2"};
+static const NVGcolor PART_COLORS[6] = {nvgRGB(0x2e, 0xc4, 0xb6), nvgRGB(0x8f, 0x7c, 0xe8), nvgRGB(0xe8, 0x9a, 0x5c),
+                                        nvgRGB(0x5c, 0xa8, 0xe8), nvgRGB(0xd8, 0x6c, 0xa8), nvgRGB(0x9a, 0xc4, 0x5c)};
 static const char* const SOURCE_NAMES[3] = {"ARCHIVE", "LOCAL", "BOTH"};
 
 // the search presets in the header field: genre, decade, FIND
@@ -73,6 +80,10 @@ struct Play {
 	int find = 0, placeIdx = 0, placeCount = 0;
 	int sync = 0;
 	std::vector<float> wave; // 160 peaks of the loop (display)
+	float tf = 1.f;          // the tempo reading: 0.5, 1, 2
+	double nativeBpm = 100;  // the loop's own tempo (the record's, read at tf)
+	int part = -1;           // PART: the song's part playing
+	bool fellBack = false;   // FIND found nothing of its kind: MUSIC instead
 };
 
 // one step back (BACK): a record and a place in it
@@ -80,7 +91,9 @@ struct Step {
 	std::shared_ptr<Rec> rec;
 	int find, bars, placeIdx;
 	int pad;   // -1: a place in a record
-	Loop loop; // a PAD's loop
+	Loop loop; // the loop as it played
+	float tf = 1.f;
+	int pos = 0;
 };
 
 /** A loop kept on a PAD: the part of the record around it (one beat more on each side, for START) and its beats. */
@@ -103,6 +116,7 @@ struct Kiste : Module {
 		SYNC_PARAM,
 		ENUMS(PAD_PARAM, 8),
 		FILTER_PARAM, DRIVE_PARAM, CRUSH_PARAM, PUNCH_PARAM,
+		POS_PARAM, TIME_PARAM, REV_PARAM, // 2.2
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -111,10 +125,11 @@ struct Kiste : Module {
 		KICK_INPUT, SNARE_INPUT, HAT_INPUT,
 		KLOW_INPUT, KMID_INPUT, KHIGH_INPUT,
 		ENUMS(PAD_INPUT, 8),
+		POS_INPUT, // 2.2
 		INPUTS_LEN
 	};
 	enum OutputId { KICK_OUTPUT, SNARE_OUTPUT, HAT_OUTPUT, L_OUTPUT, R_OUTPUT, OUTPUTS_LEN };
-	enum LightId { NEXT_LIGHT, LOOP_LIGHT, BACK_LIGHT, KEEP_LIGHT, KLOW_LIGHT, KMID_LIGHT, KHIGH_LIGHT, ENUMS(PAD_LIGHT, 8), LIGHTS_LEN };
+	enum LightId { NEXT_LIGHT, LOOP_LIGHT, BACK_LIGHT, KEEP_LIGHT, KLOW_LIGHT, KMID_LIGHT, KHIGH_LIGHT, ENUMS(PAD_LIGHT, 8), REV_LIGHT, LIGHTS_LEN };
 	// (SENS, the drum levels, the KICK / SNARE / HAT jacks: 2.0, gone in 2.1; their ids stay so old patches load)
 
 	// ---- settings (right-click)
@@ -128,6 +143,11 @@ struct Kiste : Module {
 	std::atomic<float> fadeMs{3.f};
 	std::atomic<int> retrigQuant{0}; // 0 at once, 1 next beat, 2 next bar
 	int presetIdx = 0;
+	std::atomic<bool> posBar{true};  // POSITION snaps to bars (else beats); the button in the display
+	std::mutex qmx;
+	std::string folder;              // under qmx: FOLDER, a part of the local folder ("" all)
+	std::vector<std::string> recentDirs; // the local folders chosen before (UI thread; settings)
+
 
 	// ---- the worker
 	std::thread worker;
@@ -139,6 +159,9 @@ struct Kiste : Module {
 	std::shared_ptr<Rec> cur, preload; // worker
 	std::deque<Step> history;           // worker
 	int curFind = 0, curBars = 0, curPlace = 0; // worker: what the current Play was built for
+	float curTf = 1.f;
+	int curPos = 0;
+	double lastPosBuild = 0;
 	int curPad = -1;                            // worker: a PAD plays (its loop, not a place)
 	Pad pads[NUM_PADS];                         // worker
 	std::atomic<int> padFull{0};                // bit i: PAD i holds a loop (lights, menus)
@@ -183,7 +206,7 @@ struct Kiste : Module {
 	std::atomic<float> bpmNow{0.f};    // the tempo the loop plays at (0: the record's own)
 	std::atomic<float> loopPhase{-1.f}; // 0..1 in the loop (display)
 	std::atomic<bool> running{false};
-	std::atomic<float> speedNow{1.f}; // the record's speed (display: the platter)
+
 	Isolator iso;
 	Color color;
 	Vinyl vinyl;
@@ -198,13 +221,16 @@ struct Kiste : Module {
 		configButton(BACK_PARAM, "BACK: one step back");
 		configButton(KEEP_PARAM, "KEEP: save this record in the keep folder");
 		configSwitch(FIND_PARAM, 0.f, NUM_FIND - 1, 0.f, "FIND", {"GROOVE (drums with music)", "BREAK (drums, little music)",
-		                                                          "MUSIC (little or no drums)", "ANY (anywhere on the bar)"});
+		                                                          "MUSIC (little or no drums)", "ANY (anywhere on the bar)",
+		                                                          "VOCAL (singing; rough, without stems)",
+		                                                          "NO DRUMS (none at all)", "BASS (the bass alone or in front)"});
 		std::vector<std::string> gn(GENRE_NAMES, GENRE_NAMES + NUM_GENRES), dn;
 		for (int d = 0; d < NUM_DECADES; d++)
 			dn.push_back(decadeName(d));
 		configSwitch(GENRE_PARAM, 0.f, NUM_GENRES - 1, 0.f, "GENRE", gn);
 		configSwitch(DECADE_PARAM, 0.f, NUM_DECADES - 1, 0.f, "DECADE", dn);
-		configSwitch(BARS_PARAM, 0.f, 3.f, 0.f, "BARS", {"FOLLOW (GENRA's BARS; 2 without GENRA)", "1 bar", "2 bars", "4 bars"});
+		configSwitch(BARS_PARAM, 0.f, 4.f, 0.f, "BARS", {"FOLLOW (GENRA's BARS; 2 without GENRA)", "1 bar", "2 bars", "4 bars",
+		                                                "PART (a whole part of the song: verse, chorus …)"});
 		configSwitch(SOURCE_PARAM, 0.f, 2.f, 0.f, "SOURCE", {"ARCHIVE (Internet Archive)", "LOCAL (your music folder)", "BOTH"});
 		configParam(RARE_PARAM, 0.f, 1.f, 0.3f, "RARE (0: well known, 1: the deep end)", "%", 0.f, 100.f);
 		for (int i : {SENS_PARAM, LKICK_PARAM, LSNARE_PARAM, LHAT_PARAM}) // 2.0, not used any more
@@ -215,6 +241,10 @@ struct Kiste : Module {
 		configParam(DRIVE_PARAM, 0.f, 1.f, 0.f, "DRIVE (tape saturation)", "%", 0.f, 100.f);
 		configParam(CRUSH_PARAM, 0.f, 1.f, 0.f, "CRUSH (old samplers: MPC60 … SP-1200 … broken)", "%", 0.f, 100.f);
 		configParam(PUNCH_PARAM, 0.f, 1.f, 0.f, "PUNCH (compressor)", "%", 0.f, 100.f);
+		configParam(POS_PARAM, -1.f, 1.f, 0.f, "POSITION (moves the loop through the song; PART: from part to part)", "%", 0.f, 100.f);
+		configSwitch(TIME_PARAM, 0.f, 3.f, 0.f, "TEMPO READING", {"AUTO (half or double time if that is nearer the tempo)",
+		                                                          "½ (half time)", "1×", "×2 (double time)"});
+		configSwitch(REV_PARAM, 0.f, 1.f, 0.f, "REVERSE", {"off", "backwards"});
 		configParam(EQLOW_PARAM, 0.f, 1.f, 0.5f, "LOW (left: gone, right: +6 dB)");
 		configParam(EQMID_PARAM, 0.f, 1.f, 0.5f, "MID (left: gone, right: +6 dB)");
 		configParam(EQHIGH_PARAM, 0.f, 1.f, 0.5f, "HIGH (left: gone, right: +6 dB)");
@@ -230,7 +260,8 @@ struct Kiste : Module {
 		                                                          "REPITCH (like a record player: faster is higher)",
 		                                                          "SLICE (each 16th starts in place, no stretching)",
 		                                                          "FREE (the record's own tempo)"});
-		for (int i : {FIND_PARAM, GENRE_PARAM, DECADE_PARAM, BARS_PARAM, SOURCE_PARAM, SYNC_PARAM, KLOW_PARAM, KMID_PARAM, KHIGH_PARAM})
+		for (int i : {FIND_PARAM, GENRE_PARAM, DECADE_PARAM, BARS_PARAM, SOURCE_PARAM, SYNC_PARAM, KLOW_PARAM, KMID_PARAM, KHIGH_PARAM,
+		              TIME_PARAM, REV_PARAM})
 			paramQuantities[i]->randomizeEnabled = false;
 		configInput(GATE_INPUT, "Gate (the loop is heard while it is high; it keeps running in time)");
 		configInput(VEL_INPUT, "Velocity (0..10 V: level)");
@@ -248,6 +279,7 @@ struct Kiste : Module {
 		configInput(KLOW_INPUT, "KILL LOW gate");
 		configInput(KMID_INPUT, "KILL MID gate");
 		configInput(KHIGH_INPUT, "KILL HIGH gate");
+		configInput(POS_INPUT, "POSITION CV (±5 V: the whole range)");
 		for (int i : {KICK_OUTPUT, SNARE_OUTPUT, HAT_OUTPUT})
 			configOutput(i, "(not used)");
 		configOutput(L_OUTPUT, "Left");
@@ -295,7 +327,13 @@ struct Kiste : Module {
 			keepDir = json_string_value(v);
 		if ((v = json_object_get(r, "online")))
 			online = json_is_true(v);
+		if ((v = json_object_get(r, "recentDirs")) && json_is_array(v))
+			for (size_t i = 0; i < json_array_size(v); i++)
+				if (json_is_string(json_array_get(v, i)))
+					recentDirs.push_back(json_string_value(json_array_get(v, i)));
 		json_decref(r);
+		if (!localDir.empty() && std::find(recentDirs.begin(), recentDirs.end(), localDir) == recentDirs.end())
+			recentDirs.insert(recentDirs.begin(), localDir);
 		if (keepDir.empty())
 			keepDir = system::isDirectory("D:/") ? "D:/Samples/KISTE" : asset::user("GenraKiste/keep");
 	}
@@ -305,6 +343,10 @@ struct Kiste : Module {
 		json_object_set_new(r, "localDir", json_string(localDir.c_str()));
 		json_object_set_new(r, "keepDir", json_string(keepDir.c_str()));
 		json_object_set_new(r, "online", json_boolean(online.load()));
+		json_t* rd = json_array();
+		for (const std::string& d : recentDirs)
+			json_array_append_new(rd, json_string(d.c_str()));
+		json_object_set_new(r, "recentDirs", rd);
 		json_dump_file(r, settingsPath().c_str(), JSON_INDENT(2));
 		json_decref(r);
 	}
@@ -316,6 +358,11 @@ struct Kiste : Module {
 		json_object_set_new(r, "fade", json_real(fadeMs.load()));
 		json_object_set_new(r, "retrig", json_integer(retrigQuant.load()));
 		json_object_set_new(r, "preset", json_integer(presetIdx));
+		json_object_set_new(r, "posBar", json_boolean(posBar.load()));
+		{
+			std::lock_guard<std::mutex> lq(qmx);
+			json_object_set_new(r, "folder", json_string(folder.c_str()));
+		}
 		std::lock_guard<std::mutex> lk(smx);
 		if (padsState)
 			json_object_set(r, "pads", padsState);
@@ -342,6 +389,12 @@ struct Kiste : Module {
 			retrigQuant = (int) json_integer_value(v);
 		if ((v = json_object_get(r, "preset")))
 			presetIdx = clamp((int) json_integer_value(v), 0, NUM_PRESETS - 1);
+		if ((v = json_object_get(r, "posBar")))
+			posBar = !json_is_false(v);
+		if ((v = json_object_get(r, "folder")) && json_is_string(v)) {
+			std::lock_guard<std::mutex> lq(qmx);
+			folder = json_string_value(v);
+		}
 		// the PADS of the patch (their audio is in the patch's own folder)
 		if (json_t* pj = json_object_get(r, "pads")) {
 			std::lock_guard<std::mutex> lk(wmx);
@@ -369,14 +422,17 @@ struct Kiste : Module {
 	json_t* padsState = nullptr; // under smx: what dataToJson writes about the PADS (the worker keeps it up to date)
 
 	// ---------------------------------------------------------------- what the knobs say (any thread)
+	/** 1, 2, 4 bars; 0: PART. */
 	int barsWanted() {
-		int b = (int) params[BARS_PARAM].getValue();
+		int b = (int) std::round(params[BARS_PARAM].getValue());
 		if (b == 1)
 			return 1;
 		if (b == 2)
 			return 2;
 		if (b == 3)
 			return 4;
+		if (b == 4)
+			return 0;
 		int g = genraBars.load();
 		return g > 0 ? g : 2;
 	}
@@ -385,7 +441,36 @@ struct Kiste : Module {
 		q.genre = (int) params[GENRE_PARAM].getValue();
 		q.decade = (int) params[DECADE_PARAM].getValue();
 		q.rare = params[RARE_PARAM].getValue();
+		std::lock_guard<std::mutex> lq(qmx);
+		q.folder = folder;
 		return q;
+	}
+	/** The tempo reading for a record: ½, 1×, ×2, or AUTO (the one nearer the tempo playing). */
+	float tempoReading(const Rec& r) {
+		int t = (int) std::round(params[TIME_PARAM].getValue());
+		if (t == 1)
+			return 0.5f;
+		if (t == 2)
+			return 1.f;
+		if (t == 3)
+			return 2.f;
+		int sync = (int) params[SYNC_PARAM].getValue();
+		return sync == S_FREE ? 1.f : autoTempo(r.an.bpm, bpmNow.load());
+	}
+	float posValue() {
+		float v = params[POS_PARAM].getValue();
+		if (inputs[POS_INPUT].isConnected())
+			v += inputs[POS_INPUT].getVoltage() / 5.f;
+		return clamp(v, -1.f, 1.f);
+	}
+	/** POSITION as a shift: in the record's beats (on bars: whole bars), PART: in parts. */
+	int posOffset(const Rec& r, int bars) {
+		float v = posValue();
+		if (bars == 0 && r.an.partCount() > 0)
+			return (int) std::lround(v * r.an.partCount());
+		int unit = posBar.load() ? 4 : 1;
+		int total = (int) r.an.beats.size();
+		return (int) std::lround(v * total / unit) * unit;
 	}
 	float semis() {
 		return params[PITCH_PARAM].getValue() + (inputs[PITCH_INPUT].isConnected() ? inputs[PITCH_INPUT].getVoltage() * 12.f : 0.f);
@@ -587,27 +672,68 @@ struct Kiste : Module {
 			v /= mx;
 	}
 
-	/** Build what plays: the place `idx` of FIND in BARS of the record. */
-	Play* build(const std::shared_ptr<Rec>& r, int find, int bars, int idx) {
-		const auto& pl = r->an.places[barsIndex(bars)][find];
+	/** The places of FIND for a loop of `bars` (0: PART) read at tf; nothing of its kind: MUSIC, then ANY. */
+	static const std::vector<Place>& placesFor(const Analysis& an, int find, int bars, float tf, bool& fell) {
+		int srcBars = bars > 0 ? clamp((int) std::lround(bars / tf), 1, 4) : 1;
+		const std::vector<Place>* pl = &an.places[barsIndex(srcBars)][find];
+		fell = false;
+		if (pl->empty() && find >= F_VOCAL)
+			pl = &an.places[barsIndex(srcBars)][F_MUSIC], fell = true;
+		if (pl->empty())
+			pl = &an.places[barsIndex(srcBars)][F_ANY], fell = find != F_ANY;
+		return *pl;
+	}
+
+	/** Build what plays: the place `idx` of FIND, `bars` long (0: the part around it), read at tf, moved by pos. */
+	Play* build(const std::shared_ptr<Rec>& r, int find, int bars, int idx, float tf, int pos) {
+		const Analysis& an = r->an;
+		bool fell;
+		const std::vector<Place>& pl = placesFor(an, find, bars, tf, fell);
 		if (pl.empty())
 			return nullptr;
 		idx = ((idx % (int) pl.size()) + (int) pl.size()) % (int) pl.size();
+		int beat = pl[idx].beat;
 		Loop lp;
-		if (!makeLoop(r->an, pl[idx].beat, bars, lp))
-			return nullptr;
-		Play* p = buildFrom(r, lp, -1);
+		int part = -1;
+		if (bars == 0 && an.partCount() > 0) {
+			// PART: the part around the place, POSITION goes from part to part
+			part = clamp(an.partOfBeat(beat) + pos, 0, an.partCount() - 1);
+			const Part& pt = an.parts[part];
+			beat = an.barBeat[pt.startBar];
+			int lb = std::max(1, (int) std::lround((pt.endBar - pt.startBar) * tf));
+			bool ok = false;
+			for (; lb >= 1 && !ok; lb--)
+				ok = makeLoopT(an, beat, lb, tf, lp);
+			if (!ok)
+				return nullptr;
+		} else {
+			int b = bars > 0 ? bars : 4;
+			int need = (int) std::ceil(4.0 * b / tf);
+			int last = (int) an.beats.size() - 1 - need;
+			if (last < 0)
+				return nullptr;
+			beat = clamp(beat + pos, 0, last);
+			if (posBar.load() || pos == 0) // (on a downbeat)
+				while (beat > 0 && ((beat - an.downPhase) % 4 + 4) % 4 != 0)
+					beat--;
+			if (!makeLoopT(an, beat, b, tf, lp))
+				return nullptr;
+		}
+		Play* p = buildFrom(r, lp, -1, -1.f, tf);
 		p->find = find, p->placeIdx = idx, p->placeCount = (int) pl.size();
+		p->part = part, p->fellBack = fell;
 		return p;
 	}
 
 	/** What plays, from a record and a loop in it (a place, or a PAD's loop). */
-	Play* buildFrom(const std::shared_ptr<Rec>& r, const Loop& lp, int pad, float bpm = -1.f) {
+	Play* buildFrom(const std::shared_ptr<Rec>& r, const Loop& lp, int pad, float bpm = -1.f, float tf = 1.f) {
 		Play* p = new Play;
 		p->rec = r;
 		p->loop = lp;
 		p->pad = pad;
 		p->placeCount = 1;
+		p->tf = tf;
+		p->nativeBpm = lp.bpm(r->audio.sr);
 		// the loop's picture
 		const int N = 160;
 		int bars = lp.bars;
@@ -633,7 +759,9 @@ struct Kiste : Module {
 			return nullptr;
 		if (curPad >= 0 && pads[curPad].rec == cur)
 			return buildFrom(cur, pads[curPad].loop, curPad);
-		return build(cur, curFind, curBars, curPlace);
+		if (curFromStep) // BACK: the loop as it was
+			return buildFrom(cur, stepLoop, -1, -1.f, curTf);
+		return build(cur, curFind, curBars, curPlace, curTf, curPos);
 	}
 
 	// ---------------------------------------------------------------- the PADS (worker)
@@ -806,12 +934,14 @@ struct Kiste : Module {
 			a = std::max(0L, a), b = std::min((long) r.audio.frames(), b);
 			out.L.assign(r.audio.L.begin() + a, r.audio.L.begin() + b);
 			out.R.assign((r.audio.R.empty() ? r.audio.L : r.audio.R).begin() + a, (r.audio.R.empty() ? r.audio.L : r.audio.R).begin() + b);
-			bpmOut = r.an.bpm;
+			bpmOut = (float) pd.loop.bpm(r.audio.sr);
+			if (params[REV_PARAM].getValue() > 0.5f) // (raw, but as it plays: backwards)
+				std::reverse(out.L.begin(), out.L.end()), std::reverse(out.R.begin(), out.R.end());
 		} else {
 			float bpm = bpmNow.load();
 			int sync = (int) params[SYNC_PARAM].getValue();
 			if (bpm <= 1.f || sync == S_FREE)
-				bpm = r.an.bpm;
+				bpm = (float) pd.loop.bpm(r.audio.sr);
 			std::unique_ptr<Play> p(buildFrom(pd.rec, pd.loop, i, bpm));
 			int bars = pd.loop.bars;
 			double len16 = 16.0 * bars;
@@ -832,7 +962,8 @@ struct Kiste : Module {
 			for (int pass = 0; pass < 2; pass++)
 				for (size_t k = 0; k < n; k++) {
 					float l = 0, rr = 0;
-					sampleAt(p.get(), k / spb16, spb16, out.sr, st, se, sync == S_FREE ? S_REPITCH : sync, l, rr);
+					sampleAt(p.get(), k / spb16, spb16, out.sr, st, se, sync == S_FREE ? S_REPITCH : sync, l, rr,
+					         params[REV_PARAM].getValue() > 0.5f);
 					is.process(l, rr, tg);
 					co.process(l, rr, params[FILTER_PARAM].getValue(), params[DRIVE_PARAM].getValue(),
 					           params[CRUSH_PARAM].getValue(), params[PUNCH_PARAM].getValue());
@@ -970,8 +1101,8 @@ struct Kiste : Module {
 					if (r->an.ok) {
 						makeOverview(*r);
 						cur = r;
-						curFind = find, curBars = bars, curPlace = restorePlace;
-						handOver(build(cur, find, bars, curPlace));
+						setWant(find, bars, restorePlace);
+						handOver(build(cur, find, bars, curPlace, curTf, curPos));
 						showRec(cur);
 					}
 				}
@@ -988,8 +1119,8 @@ struct Kiste : Module {
 						pushHistory();
 					cur = r;
 					curPad = -1, padActive = -1;
-					curFind = find, curBars = bars, curPlace = 0;
-					Play* p = build(cur, find, bars, 0);
+					setWant(find, bars, 0);
+					Play* p = build(cur, find, bars, 0, curTf, curPos);
 					if (p) {
 						handOver(p);
 						digCount++;
@@ -1003,31 +1134,41 @@ struct Kiste : Module {
 				pushHistory();
 				if (curPad >= 0) { // a PAD plays: on with the record dug last
 					if (dugRec) {
-						cur = dugRec, curPlace = dugPlace + 1;
+						cur = dugRec;
 						curPad = -1, padActive = -1;
-						curFind = find, curBars = bars;
-						handOver(build(cur, find, bars, curPlace));
+						setWant(find, bars, dugPlace + 1);
+						handOver(build(cur, find, bars, curPlace, curTf, curPos));
 						showRec(cur);
 					} else
 						setStatus("A PAD PLAYS · NEXT TO DIG");
 				} else {
-					curPlace++;
-					curFind = find, curBars = bars;
-					handOver(build(cur, find, bars, curPlace));
+					setWant(find, bars, curPlace + 1);
+					handOver(build(cur, find, bars, curPlace, curTf, curPos));
 				}
 			}
 			if (reqBack.exchange(0) && !history.empty()) {
 				Step s = history.back();
 				history.pop_back();
 				cur = s.rec;
-				curFind = s.find, curBars = s.bars, curPlace = s.placeIdx;
+				setWant(find, bars, s.placeIdx);
 				if (s.pad >= 0) {
 					curPad = s.pad; // (its loop comes back even if the PAD changed since)
 					padActive = pads[s.pad].rec == s.rec ? s.pad : -1;
 					handOver(buildFrom(cur, s.loop, s.pad));
 				} else {
 					curPad = -1, padActive = -1;
-					handOver(build(cur, s.find, s.bars, s.placeIdx));
+					// the loop as it played; the knobs take over again when one of them moves
+					curFromStep = !s.loop.beatPos.empty();
+					stepLoop = s.loop;
+					curTf = s.tf;
+					Play* p = curFromStep ? buildFrom(cur, s.loop, -1, -1.f, s.tf) : build(cur, s.find, s.bars, s.placeIdx, curTf, curPos);
+					if (p && curFromStep) {
+						bool fell;
+						p->find = s.find, p->placeIdx = s.placeIdx;
+						p->placeCount = (int) placesFor(cur->an, s.find, s.bars, s.tf, fell).size();
+						p->part = s.bars == 0 ? cur->an.partOfBeat(s.loop.beat) : -1;
+					}
+					handOver(p);
 				}
 				showRec(cur);
 			}
@@ -1036,22 +1177,42 @@ struct Kiste : Module {
 				dugRec = cur, dugPlace = curPlace;
 			if (reqKeep.exchange(0) && cur)
 				keep(*cur);
-			// FIND or BARS changed: the same record, the best place for it (BARS: the same start)
-			if (cur && curPad < 0 && (find != curFind || bars != curBars)) {
-				int idx = 0;
-				if (find == curFind) { // only BARS: the place nearest to the one playing
-					const auto& now = cur->an.places[barsIndex(curBars)][curFind];
-					const auto& pl = cur->an.places[barsIndex(bars)][find];
-					if (!now.empty() && !pl.empty()) {
-						int beat = now[((curPlace % (int) now.size()) + (int) now.size()) % (int) now.size()].beat;
-						int best = 1 << 30;
-						for (int i = 0; i < (int) pl.size(); i++)
-							if (std::abs(pl[i].beat - beat) < best)
-								best = std::abs(pl[i].beat - beat), idx = i;
-					}
+			// FIND, BARS, the tempo reading or POSITION changed: the same record, the place nearest to the one playing
+			if (cur && curPad < 0) {
+				float tf = tempoReading(*cur);
+				// AUTO: stay with the reading playing unless the other one is clearly nearer (a wobbling clock)
+				float tgt = bpmNow.load();
+				if ((int) std::round(params[TIME_PARAM].getValue()) == 0 && tf != curTf && tgt > 1.f) {
+					double dCur = std::fabs(std::log2(cur->an.bpm * curTf / tgt)), dNew = std::fabs(std::log2(cur->an.bpm * tf / tgt));
+					if (dCur - dNew < 0.06)
+						tf = curTf;
 				}
-				curFind = find, curBars = bars, curPlace = idx;
-				handOver(build(cur, find, bars, idx));
+				int pos = posOffset(*cur, bars);
+				bool other = find != curFind || bars != curBars || tf != curTf;
+				double tnow = system::getTime();
+				bool moved = pos != curPos && tnow - lastPosBuild > 0.12;
+				if (other || moved) {
+					int idx = curPlace;
+					if (other) {
+						idx = 0;
+						if (find == curFind) { // the place nearest to the one playing
+							bool f1, f2;
+							const auto& now = placesFor(cur->an, curFind, curBars, curTf, f1);
+							const auto& pl = placesFor(cur->an, find, bars, tf, f2);
+							if (!now.empty() && !pl.empty()) {
+								int beat = now[((curPlace % (int) now.size()) + (int) now.size()) % (int) now.size()].beat;
+								int best = 1 << 30;
+								for (int i = 0; i < (int) pl.size(); i++)
+									if (std::abs(pl[i].beat - beat) < best)
+										best = std::abs(pl[i].beat - beat), idx = i;
+							}
+						}
+					}
+					lastPosBuild = tnow;
+					curFind = find, curBars = bars, curPlace = idx, curTf = tf, curPos = pos;
+					curFromStep = false;
+					handOver(build(cur, find, bars, idx, tf, pos));
+				}
 			}
 			// SENS, tempo, PITCH, START or SYNC changed: build again (no more than every 300 ms)
 			double now = system::getTime();
@@ -1103,14 +1264,26 @@ struct Kiste : Module {
 	int dugPlace = 0;
 	std::string preloadQuery;
 	std::string queryKey() {
-		return string::f("%d/%d/%d/%.1f", (int) params[GENRE_PARAM].getValue(), (int) params[DECADE_PARAM].getValue(),
-		                 (int) params[SOURCE_PARAM].getValue(), params[RARE_PARAM].getValue());
+		std::lock_guard<std::mutex> lq(qmx);
+		return string::f("%d/%d/%d/%.1f/", (int) params[GENRE_PARAM].getValue(), (int) params[DECADE_PARAM].getValue(),
+		                 (int) params[SOURCE_PARAM].getValue(), params[RARE_PARAM].getValue()) + folder;
 	}
+
+	/** What the next build is for (worker): the knobs now, the place `place`. */
+	void setWant(int find, int bars, int place) {
+		curFind = find, curBars = bars, curPlace = place;
+		curTf = cur ? tempoReading(*cur) : 1.f;
+		curPos = cur ? posOffset(*cur, bars) : 0;
+		curFromStep = false;
+	}
+	bool curFromStep = false; // worker: BACK brought a loop back as it was
+	Loop stepLoop;
 
 	void pushHistory() {
 		Step st;
 		st.rec = cur, st.find = curFind, st.bars = curBars, st.placeIdx = curPlace, st.pad = curPad;
-		if (curPad >= 0 && !alive.empty())
+		st.tf = curTf, st.pos = curPos;
+		if (!alive.empty() && alive.back()->rec == cur)
 			st.loop = alive.back()->loop;
 		history.push_back(st);
 		while (history.size() > 30)
@@ -1182,6 +1355,23 @@ struct Kiste : Module {
 		}
 		genraBars = gb;
 		wcv.notify_all();
+	}
+
+	/** A local folder (UI thread): its own index is loaded, a scan only where it stopped or never ran. */
+	void useLocalDir(const std::string& d) {
+		if (d.empty())
+			return;
+		localDir = d;
+		recentDirs.erase(std::remove(recentDirs.begin(), recentDirs.end(), d), recentDirs.end());
+		recentDirs.insert(recentDirs.begin(), d);
+		if (recentDirs.size() > 8)
+			recentDirs.resize(8);
+		{
+			std::lock_guard<std::mutex> lq(qmx);
+			folder.clear(); // (the folders of the other root mean nothing here)
+		}
+		saveSettings();
+		local.start(localDir, false);
 	}
 
 	void choosePreset(int i) {
@@ -1259,7 +1449,7 @@ struct Kiste : Module {
 		Play* p = play;
 		if (!song && !inputs[CLOCK_INPUT].isConnected()) {
 			// no clock: the record's own tempo
-			float nb = p && p->rec ? p->rec->an.bpm : 100.f;
+			float nb = p && p->rec ? (float) p->nativeBpm : 100.f;
 			freePos += nb / 60.f * 4.f / sr;
 			pos16 = freePos;
 			run = true;
@@ -1360,22 +1550,16 @@ struct Kiste : Module {
 		lights[LOOP_LIGHT].setBrightnessSmooth(pressed[1] ? 1.f : 0.f, dt * 0.2f);
 		lights[BACK_LIGHT].setBrightnessSmooth(pressed[2] ? 1.f : 0.f, dt * 0.2f);
 		lights[KEEP_LIGHT].setBrightnessSmooth(keptFlash > 0.f ? 1.f : 0.f, dt);
+		lights[REV_LIGHT].setBrightness(params[REV_PARAM].getValue() > 0.5f ? 1.f : 0.f);
 		if (pressed[3])
 			keptFlash = 0.4f;
 		int full = padFull.load(), act = padActive.load();
 		for (int i = 0; i < NUM_PADS; i++)
 			lights[PAD_LIGHT + i].setBrightness(i == act ? 1.f : (full >> i & 1) ? 0.22f : 0.f);
 		keptFlash -= dt;
-		speedNow = p && run ? (float) speedOf(p, bpm) : 0.f;
+
 	}
 	float blink = 0.f, keptFlash = 0.f;
-
-	double speedOf(Play* p, float bpm) {
-		int sync = p->sync;
-		if (sync == S_REPITCH && bpm > 0.f && p->rec)
-			return bpm / std::max(1.f, p->rec->an.bpm);
-		return 1.0;
-	}
 
 	void retire(Play* p) {
 		if (!p)
@@ -1399,29 +1583,33 @@ struct Kiste : Module {
 			ph += len16;
 		float st = std::round(startBeats() * 100.f) / 100.f;
 		float s = semis();
+		bool rev = params[REV_PARAM].getValue() > 0.5f;
 		if (p->sync == S_FREE) {
-			// the record's own tempo, PITCH changes speed (as a record player)
+			// the record's own tempo, PITCH changes speed (as a record player); REVERSE: backwards
 			double pitchRatio = std::pow(2.0, s / 12.0);
 			double fadeS = std::max(1.0, fadeMs.load() * 0.001 * sr);
 			const std::vector<float>& R = a.R.empty() ? a.L : a.R;
 			double s0 = p->loop.srcAt(0, st), s1 = p->loop.srcAt(len16, st);
 			double& fs = main ? freeSrc : freeSrcFade;
 			if (fs < s0 || fs >= s1)
-				fs = s0;
+				fs = rev ? s1 - 1 : s0;
 			double edge = std::min(fs - s0, s1 - fs) / a.sr * sr;
 			float g = (float) std::min(1.0, edge / fadeS);
 			outL = readAt(a.L, fs) * g, outR = readAt(R, fs) * g;
-			fs += a.sr / sr * pitchRatio;
+			fs += (rev ? -1.0 : 1.0) * a.sr / sr * pitchRatio;
+			if (rev && fs < s0)
+				fs = s1 - 1;
 			return;
 		}
 		float bpm = bpmNow.load();
 		double spb16 = bpm > 0.f ? 60.0 / bpm / 4.0 * sr : p->loop.length() / len16 / a.sr * sr; // engine samples per 16th
-		sampleAt(p, ph, spb16, sr, st, s, p->sync, outL, outR);
+		sampleAt(p, ph, spb16, sr, st, s, p->sync, outL, outR, rev);
 	}
 
 	/** One sample at the place ph (16ths into the loop), spb16 output samples per 16th: STRETCH, REPITCH, SLICE. Keeps
 	 *  no state, so the WAV export uses it too. */
-	void sampleAt(const Play* p, double ph, double spb16, float sr, float st, float s, int sync, float& outL, float& outR) {
+	void sampleAt(const Play* p, double ph, double spb16, float sr, float st, float s, int sync, float& outL, float& outR,
+	              bool rev = false) {
 		const Audio& a = p->rec->audio;
 		const std::vector<float>& R = a.R.empty() ? a.L : a.R;
 		double len16 = 16.0 * p->loop.bars;
@@ -1433,10 +1621,26 @@ struct Kiste : Module {
 		double toEdge = std::min(ph, len16 - ph) * spb16;
 		float seam = (float) std::min(1.0, toEdge / fadeS);
 		if (sync == S_SLICE) {
-			// each 16th starts where it is in the record and plays on at the record's speed (PITCH: faster / slower)
+			// each 16th starts where it is in the record and plays on at the record's speed (PITCH: faster / slower);
+			// REVERSE: the 16ths from the last to the first, each one backwards from its end
 			double pitchRatio = std::pow(2.0, s / 12.0);
 			int step = (int) ph;
 			double into = (ph - step) * spb16; // output samples since the 16th began
+			if (rev) {
+				int n16 = (int) len16;
+				int rs = n16 - 1 - step;
+				double dir = -a.sr / sr * pitchRatio;
+				double src = p->loop.srcAt(rs + 1, st) + into * dir;
+				float g = (float) std::min(1.0, into / (0.002 * sr));
+				float gEnd = (float) std::min(1.0, (spb16 - into) / (0.002 * sr));
+				g = std::min(g, std::max(0.f, gEnd));
+				int prs = rs == n16 - 1 ? 0 : rs + 1;
+				double prevSrc = p->loop.srcAt(prs + 1, st) + (into + spb16) * dir;
+				float gp = into < 0.002 * sr ? 1.f - g : 0.f;
+				outL = (readAt(a.L, src) * g + readAt(a.L, prevSrc) * gp) * seam;
+				outR = (readAt(R, src) * g + readAt(R, prevSrc) * gp) * seam;
+				return;
+			}
 			double src = p->loop.srcAt(step, st) + into * a.sr / sr * pitchRatio;
 			float g = (float) std::min(1.0, into / (0.002 * sr)); // a short fade in each 16th
 			float gEnd = (float) std::min(1.0, (spb16 - into) / (0.002 * sr));
@@ -1449,6 +1653,8 @@ struct Kiste : Module {
 			return;
 		}
 		// STRETCH, REPITCH: the rendered loop if there is one for this tempo, else the record player
+		if (rev) // the other STRETCH / REPITCH ways: the loop read from its end
+			ph = std::max(0.0, len16 - ph - 1e-6);
 		if (!p->stretched.L.empty()) {
 			const Audio& b = p->stretched;
 			double idx = ph / len16 * b.frames();
@@ -1463,9 +1669,29 @@ struct Kiste : Module {
 };
 
 // ------------------------------------------------------------------------------------------------ the panel
-struct Display : TransparentWidget {
+static std::string upper(std::string s) {
+	for (char& c : s)
+		c = (char) std::toupper((unsigned char) c);
+	return s;
+}
+
+/** The display: the whole record (its parts as coloured blocks) and the loop (its chords) on the left, the record's
+ *  name, tempo, key on the right, a line of state under the picture; BEAT / BAR (POSITION) is a button in it. */
+struct Display : Widget {
 	Kiste* module = nullptr;
 	Rect screen, info; // relative to this widget
+	Rect toggleRect() const {
+		float bw = mm2px(10.5f), bh = mm2px(2.6f);
+		return Rect(Vec(screen.pos.x + screen.size.x - bw - mm2px(1.f), screen.pos.y + screen.size.y - bh - mm2px(0.4f)), Vec(bw, bh));
+	}
+	void onButton(const ButtonEvent& e) override {
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT && module && toggleRect().contains(e.pos)) {
+			module->posBar = !module->posBar.load();
+			e.consume(this);
+			return;
+		}
+		Widget::onButton(e);
+	}
 	void drawLayer(const DrawArgs& args, int layer) override {
 		if (layer != 1)
 			return;
@@ -1481,47 +1707,103 @@ struct Display : TransparentWidget {
 			pp = module->shownPlay;
 		}
 		Play* p = pp && pp->rec == rec ? pp.get() : nullptr;
-		// ---- the screen: the whole record above, the loop below
 		float x0 = screen.pos.x, y0 = screen.pos.y, w = screen.size.x, h = screen.size.y;
-		float oh = h * 0.28f;
+		float lineH = mm2px(2.9f);     // the line of state at the bottom
+		float oh = (h - lineH) * 0.30f; // the whole record
+		float px0 = x0 + 2, pw = w - 4;
+		// ---- the whole record: its parts as blocks behind it, the loop's place
 		if (rec && !rec->overview.empty()) {
+			const Analysis& an = rec->an;
+			double tot = std::max<double>(1, rec->audio.frames());
+			for (int i = 0; i < an.partCount(); i++) {
+				const Part& pt = an.parts[i];
+				double s0 = an.beats[an.barBeat[pt.startBar]];
+				int eb = an.barBeat[pt.endBar - 1] + 4;
+				double s1 = eb < (int) an.beats.size() ? an.beats[eb] : tot;
+				float bx0 = px0 + pw * (float) (s0 / tot), bx1 = px0 + pw * (float) (s1 / tot);
+				NVGcolor c = PART_COLORS[pt.label % 6];
+				c.a = 0.16f;
+				nvgBeginPath(vg);
+				nvgRect(vg, bx0 + 0.5f, y0 + 0.5f, std::max(1.f, bx1 - bx0 - 1.f), oh + 1);
+				nvgFillColor(vg, c);
+				nvgFill(vg);
+				c.a = 0.9f;
+				nvgBeginPath(vg);
+				nvgRect(vg, bx0 + 0.5f, y0 + 0.5f, std::max(1.f, bx1 - bx0 - 1.f), 1.6f);
+				nvgFillColor(vg, c);
+				nvgFill(vg);
+				if (bx1 - bx0 > mm2px(2.2f)) {
+					std::string lab(1, (char) ('A' + pt.label % 26));
+					if (pt.label == an.chorusLabel && bx1 - bx0 > mm2px(5.f))
+						lab += "?";
+					gui::text(vg, font, bx0 + 2.f, y0 + 7.5f, lab, 5.6f, c, NVG_ALIGN_LEFT, 0.3f);
+				}
+			}
 			int n = (int) rec->overview.size();
 			nvgBeginPath(vg);
 			for (int i = 0; i < n; i++) {
-				float x = x0 + 2 + (w - 4) * i / n, a = rec->overview[i] * oh * 0.45f;
-				nvgMoveTo(vg, x, y0 + 1 + oh / 2 - a);
-				nvgLineTo(vg, x, y0 + 1 + oh / 2 + a);
+				float x = px0 + pw * i / n, a = rec->overview[i] * oh * 0.42f;
+				nvgMoveTo(vg, x, y0 + 2 + oh / 2 - a);
+				nvgLineTo(vg, x, y0 + 2 + oh / 2 + a);
 			}
 			nvgStrokeColor(vg, gui::DIM);
 			nvgStrokeWidth(vg, 0.6f);
 			nvgStroke(vg);
 			if (p) {
-				double tot = rec->audio.frames();
-				float lx0 = x0 + 2 + (w - 4) * (float) (p->loop.start() / tot), lx1 = x0 + 2 + (w - 4) * (float) (p->loop.end() / tot);
+				float lx0 = px0 + pw * (float) (p->loop.start() / tot), lx1 = px0 + pw * (float) (p->loop.end() / tot);
 				nvgBeginPath(vg);
-				nvgRect(vg, lx0, y0 + 0.5f, std::max(1.5f, lx1 - lx0), oh + 1);
-				NVGcolor c = ACC;
-				c.a = 0.35f;
+				nvgRect(vg, lx0, y0 + 0.5f, std::max(1.5f, lx1 - lx0), oh + 2);
+				NVGcolor c = gui::WHITE;
+				c.a = 0.18f;
 				nvgFillColor(vg, c);
 				nvgFill(vg);
+				nvgStrokeColor(vg, gui::WHITE);
+				nvgStrokeWidth(vg, 0.6f);
+				nvgStroke(vg);
 			}
 		}
-		float ly = y0 + oh + 4, lh = h - oh - 11;
+		// ---- the loop: its wave, the bars with their chords, the play line
+		float ly = y0 + oh + 5, lh = h - oh - 5 - lineH - 1;
+		bool rev = module && module->params[Kiste::REV_PARAM].getValue() > 0.5f;
 		if (p && !p->wave.empty()) {
 			int n = (int) p->wave.size();
-			float cy = ly + lh / 2;
+			float cy = ly + lh / 2 + 2.f;
 			nvgBeginPath(vg);
 			for (int i = 0; i < n; i++) {
-				float x = x0 + 2 + (w - 4) * i / n, a = p->wave[i] * lh * 0.48f;
+				float x = px0 + pw * i / n, a = p->wave[rev ? n - 1 - i : i] * (lh - 6.f) * 0.48f;
 				nvgMoveTo(vg, x, cy - a);
 				nvgLineTo(vg, x, cy + a);
 			}
 			nvgStrokeColor(vg, ACC);
 			nvgStrokeWidth(vg, 0.9f);
 			nvgStroke(vg);
+			// the bars and their chords (the record's bars the loop starts in)
+			int bars = p->loop.bars;
+			const Analysis& an = rec->an;
+			float barW = pw / std::max(1, bars);
+			for (int b = 0; b < bars; b++) {
+				int bi = rev ? bars - 1 - b : b;
+				float x = px0 + barW * b;
+				if (b > 0) {
+					nvgBeginPath(vg);
+					nvgMoveTo(vg, x, ly);
+					nvgLineTo(vg, x, ly + lh);
+					nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 40));
+					nvgStrokeWidth(vg, 0.6f);
+					nvgStroke(vg);
+				}
+				if (barW > mm2px(3.5f) && (size_t) (4 * bi) < p->loop.beatPos.size()) {
+					int rb = an.barAt(p->loop.beatPos[4 * bi] + 64);
+					if (rb >= 0 && rb < (int) an.barChord.size()) {
+						std::string c = chordName(an.barChord[rb]);
+						if (!c.empty())
+							gui::text(vg, font, x + 2.f, ly + 5.f, c, 5.4f, gui::TXT, NVG_ALIGN_LEFT, 0.3f);
+					}
+				}
+			}
 			float ph = module ? module->loopPhase.load() : -1.f;
 			if (ph >= 0.f) {
-				float x = x0 + 2 + (w - 4) * ph;
+				float x = px0 + pw * ph;
 				nvgBeginPath(vg);
 				nvgMoveTo(vg, x, ly);
 				nvgLineTo(vg, x, ly + lh);
@@ -1530,18 +1812,31 @@ struct Display : TransparentWidget {
 				nvgStroke(vg);
 			}
 		}
-		// the line under it: BARS, FIND, tempo, status
+		// ---- the line of state: BARS, FIND, the tempo reading, the tempo (or the status)
 		std::string line;
 		if (module) {
-			int bp = (int) module->params[Kiste::BARS_PARAM].getValue();
-			int bars = p ? p->loop.bars : module->barsWanted();
+			int bp = (int) std::round(module->params[Kiste::BARS_PARAM].getValue());
 			int pa = module->padActive.load();
-			line = string::f("%s%d BAR%s · %s", bp == 0 && pa < 0 ? "FOLLOW · " : "", bars, bars > 1 ? "S" : "",
-			                 pa >= 0 ? string::f("PAD %d", pa + 1).c_str() : FIND_NAMES[(int) module->params[Kiste::FIND_PARAM].getValue()]);
-			if (rec) {
-				float b = module->bpmNow.load();
-				line += b > 0.f ? string::f(" · %.0f → %.0f BPM", rec->an.bpm, b) : string::f(" · %.0f BPM", rec->an.bpm);
+			if (pa >= 0)
+				line = string::f("PAD %d", pa + 1);
+			else {
+				if (bp == 4)
+					line = p && p->part >= 0 ? string::f("PART %c · %d BARS", 'A' + rec->an.parts[p->part].label % 26, p->loop.bars) : "PART";
+				else {
+					int bars = p ? p->loop.bars : module->barsWanted();
+					line = string::f("%s%d BAR%s", bp == 0 ? "FOLLOW · " : "", bars, bars > 1 ? "S" : "");
+				}
+				int f = clamp((int) module->params[Kiste::FIND_PARAM].getValue(), 0, NUM_FIND - 1);
+				line += std::string(" · ") + FIND_NAMES[f] + (p && p->fellBack ? " (NONE: MUSIC)" : "");
 			}
+			if (p && std::fabs(p->tf - 1.f) > 0.01f)
+				line += p->tf < 1.f ? " · ½" : " · ×2";
+			if (rec && p) {
+				float b = module->bpmNow.load();
+				line += b > 0.f ? string::f(" · %.0f → %.0f BPM", p->nativeBpm, b) : string::f(" · %.0f BPM", p->nativeBpm);
+			}
+			if (rev)
+				line += " · REVERSE";
 			if (!st.empty())
 				line = st;
 			else if (module->preloadReady.load())
@@ -1549,114 +1844,170 @@ struct Display : TransparentWidget {
 			if (module->local.scanning.load())
 				line = string::f("SCANNING … %d FILES", module->local.count.load()) + (st.empty() ? "" : " · " + st);
 		} else
-			line = "FOLLOW · 2 BARS · GROOVE";
-		gui::text(vg, font, x0 + w / 2, y0 + h - 1.5f, line, 5.4f, gui::DIM, NVG_ALIGN_CENTER, 0.5f);
-		// ---- the info: three lines
+			line = "FOLLOW · 2 BARS · GROOVE · 96 → 92 BPM";
+		Rect tr = toggleRect();
+		nvgScissor(vg, x0, y0, tr.pos.x - x0 - 2, h);
+		gui::text(vg, font, x0 + 3, y0 + h - 2.2f, upper(line), 5.2f, gui::DIM, NVG_ALIGN_LEFT, 0.5f);
+		nvgResetScissor(vg);
+		// ---- BEAT / BAR
+		{
+			bool bar = module ? module->posBar.load() : true;
+			nvgBeginPath(vg);
+			nvgRoundedRect(vg, tr.pos.x, tr.pos.y, tr.size.x, tr.size.y, mm2px(0.6f));
+			nvgFillColor(vg, nvgRGB(0x15, 0x17, 0x1c));
+			nvgFill(vg);
+			nvgStrokeColor(vg, nvgRGB(0x2c, 0x2e, 0x36));
+			nvgStrokeWidth(vg, 0.6f);
+			nvgStroke(vg);
+			float hw = tr.size.x / 2;
+			nvgBeginPath(vg);
+			nvgRoundedRect(vg, tr.pos.x + (bar ? hw : 0) + 0.6f, tr.pos.y + 0.6f, hw - 1.2f, tr.size.y - 1.2f, mm2px(0.5f));
+			nvgFillColor(vg, ACC);
+			nvgFill(vg);
+			float ty = tr.pos.y + tr.size.y / 2 + 1.9f;
+			gui::text(vg, font, tr.pos.x + hw / 2, ty, "BEAT", 5.2f, bar ? gui::TXT : nvgRGB(0x0b, 0x0c, 0x0f), NVG_ALIGN_CENTER, 0.4f);
+			gui::text(vg, font, tr.pos.x + hw * 1.5f, ty, "BAR", 5.2f, bar ? nvgRGB(0x0b, 0x0c, 0x0f) : gui::TXT, NVG_ALIGN_CENTER, 0.4f);
+		}
+		// ---- the info: four lines
 		float ix = info.pos.x + 3, iy = info.pos.y;
-		std::string l1 = "KISTE", l2 = "PRESS NEXT", l3 = "";
+		std::string l1 = "KISTE", l2 = "PRESS NEXT", l3 = "", l4 = "";
 		if (rec) {
 			const Meta& m = rec->meta;
-			l1 = m.artist.empty() ? m.title : m.artist + " · " + m.title;
-			l2 = m.genre;
+			l1 = m.artist.empty() ? m.title : m.artist;
+			l2 = m.artist.empty() ? "" : m.title;
 			if (!m.year.empty())
 				l2 += (l2.empty() ? "" : " · ") + m.year;
-			l2 += (l2.empty() ? "" : " · ") + (m.source == "ARCHIVE" ? std::string("INTERNET ARCHIVE") : std::string("LOCAL"));
-			l3 = string::f("%.0f BPM", rec->an.bpm);
+			l3 = m.genre;
+			l3 += (l3.empty() ? "" : " · ") + (m.source == "ARCHIVE" ? std::string("INTERNET ARCHIVE") : std::string("LOCAL"));
+			l4 = string::f("%.0f BPM", rec->an.bpm);
+			std::string k = keyName(rec->an.key);
+			if (!k.empty())
+				l4 += " · " + k;
 			if (p && p->pad >= 0)
-				l3 += string::f(" · PAD %d", p->pad + 1);
+				l4 += string::f(" · PAD %d", p->pad + 1);
+			else if (p && p->part >= 0)
+				l4 += string::f(" · PART %d OF %d", p->part + 1, rec->an.partCount());
 			else if (p)
-				l3 += string::f(" · LOOP %d OF %d", p->placeIdx + 1, p->placeCount);
-			l3 += string::f(" · DIG #%d · KEPT %d", module->digCount.load(), module->keptCount.load());
+				l4 += string::f(" · LOOP %d OF %d", p->placeIdx + 1, p->placeCount);
 		} else if (!module)
-			l1 = "THE HARMONY SEVEN · LOVE IS A RIVER", l2 = "SOUL · 1974 · INTERNET ARCHIVE", l3 = "96 BPM · LOOP 3 OF 11";
-		auto upper = [](std::string s) {
-			for (char& c : s)
-				c = (char) std::toupper((unsigned char) c);
-			return s;
-		};
+			l1 = "THE HARMONY SEVEN", l2 = "LOVE IS A RIVER · 1974", l3 = "SOUL · INTERNET ARCHIVE", l4 = "96 BPM · A MIN · LOOP 3 OF 11";
 		nvgScissor(vg, info.pos.x, info.pos.y, info.size.x, info.size.y);
-		float lh3 = info.size.y / 3.f;
-		gui::text(vg, font, ix, iy + lh3 * 0.8f, upper(l1), 6.4f, gui::TXT, NVG_ALIGN_LEFT, 0.6f);
-		gui::text(vg, font, ix, iy + lh3 * 1.8f, upper(l2), 6.0f, ACC, NVG_ALIGN_LEFT, 0.6f);
-		gui::text(vg, font, ix, iy + lh3 * 2.75f, upper(l3), 5.6f, gui::DIM, NVG_ALIGN_LEFT, 0.6f);
+		float lh4 = info.size.y / 4.f;
+		gui::text(vg, font, ix, iy + lh4 * 0.85f, upper(l1), 6.4f, gui::TXT, NVG_ALIGN_LEFT, 0.6f);
+		gui::text(vg, font, ix, iy + lh4 * 1.85f, upper(l2), 6.0f, ACC, NVG_ALIGN_LEFT, 0.6f);
+		gui::text(vg, font, ix, iy + lh4 * 2.85f, upper(l3), 5.6f, gui::DIM, NVG_ALIGN_LEFT, 0.6f);
+		gui::text(vg, font, ix, iy + lh4 * 3.8f, upper(l4), 5.6f, gui::DIM, NVG_ALIGN_LEFT, 0.6f);
 		nvgResetScissor(vg);
 	}
 };
 
-/** The turning record in SEARCH. */
-struct Platter : TransparentWidget {
-	Kiste* module = nullptr;
-	float angle = 0.f, arm = 0.f;
-	void step() override {
-		float dt = APP->window->getLastFrameDuration();
-		if (!std::isfinite(dt) || dt > 0.2f)
-			dt = 0.016f;
-		float sp = 0.f;
-		bool dig = false;
-		if (module) {
-			dig = module->digging.load();
-			sp = dig ? 4.f : module->speedNow.load() * (module->gateGain > 0.5f ? 1.f : 0.f);
-		}
-		angle += dt * sp * 2.f * (float) M_PI * 33.3f / 60.f;
-		arm += ((dig ? 1.f : 0.f) - arm) * std::min(1.f, dt * 8.f);
-		TransparentWidget::step();
-	}
+/** A selection field: the choice, and its title on the right if both fit (else only the choice). */
+struct KField : genra_look::ParamField {
 	void drawLayer(const DrawArgs& args, int layer) override {
-		if (layer != 1)
-			return;
-		NVGcontext* vg = args.vg;
-		float r = box.size.x * 0.44f, cx = box.size.x * 0.42f, cy = box.size.y / 2;
-		nvgBeginPath(vg);
-		nvgCircle(vg, cx, cy, r);
-		nvgFillColor(vg, nvgRGB(0x0b, 0x0c, 0x0f));
-		nvgFill(vg);
-		for (float g = 0.55f; g < 0.95f; g += 0.1f) {
-			nvgBeginPath(vg);
-			nvgCircle(vg, cx, cy, r * g);
-			nvgStrokeColor(vg, nvgRGB(0x1d, 0x1f, 0x25));
-			nvgStrokeWidth(vg, 0.6f);
-			nvgStroke(vg);
+		if (layer == 1) {
+			int t = module ? value() : 0;
+			drawField(args.vg, box.size, nameOf(t), title);
 		}
-		// a shine that turns
-		nvgBeginPath(vg);
-		nvgArc(vg, cx, cy, r * 0.85f, angle, angle + 0.9f, NVG_CW);
-		nvgStrokeColor(vg, nvgRGBA(255, 255, 255, 50));
-		nvgStrokeWidth(vg, 0.8f);
-		nvgStroke(vg);
-		nvgBeginPath(vg);
-		nvgCircle(vg, cx, cy, r * 0.36f);
-		nvgFillColor(vg, ACC);
-		nvgFill(vg);
-		// a mark on the label, so it is seen to turn
-		nvgBeginPath(vg);
-		nvgMoveTo(vg, cx + std::cos(angle) * r * 0.1f, cy + std::sin(angle) * r * 0.1f);
-		nvgLineTo(vg, cx + std::cos(angle) * r * 0.32f, cy + std::sin(angle) * r * 0.32f);
-		nvgStrokeColor(vg, nvgRGB(0x0b, 0x0c, 0x0f));
-		nvgStrokeWidth(vg, 1.2f);
-		nvgStroke(vg);
-		nvgBeginPath(vg);
-		nvgCircle(vg, cx, cy, 1.f);
-		nvgFillColor(vg, nvgRGB(0x0b, 0x0c, 0x0f));
-		nvgFill(vg);
-		// the tone arm: on the record, lifted while digging
-		float ax = cx + r * 1.25f, ay = cy - r * 0.85f;
-		float a0 = 2.2f - arm * 0.5f; // the angle of the arm
-		float tx = ax + std::cos(a0) * r * 1.15f, ty = ay + std::sin(a0) * r * 1.15f;
-		nvgBeginPath(vg);
-		nvgCircle(vg, ax, ay, 2.6f);
-		nvgFillColor(vg, nvgRGB(0x3a, 0x3c, 0x45));
-		nvgFill(vg);
-		nvgBeginPath(vg);
-		nvgMoveTo(vg, ax, ay);
-		nvgLineTo(vg, tx, ty);
-		nvgStrokeColor(vg, gui::DIM);
-		nvgStrokeWidth(vg, 1.3f);
-		nvgLineCap(vg, NVG_ROUND);
-		nvgStroke(vg);
-		nvgBeginPath(vg);
-		nvgCircle(vg, tx, ty, 1.8f);
-		nvgFillColor(vg, gui::TXT);
-		nvgFill(vg);
+		ParamWidget::drawLayer(args, layer);
+	}
+	static void drawField(NVGcontext* vg, Vec size, std::string name, const std::string& title) {
+		auto f = gui::boldFont();
+		float y = size.y / 2 + 2.6f;
+		float room = size.x - mm2px(2.f) - mm2px(6.f);
+		auto width = [&](const std::string& s, float sz, float sp) {
+			float b[4];
+			nvgFontFaceId(vg, f->handle);
+			nvgFontSize(vg, sz);
+			nvgTextLetterSpacing(vg, sp);
+			return nvgTextBounds(vg, 0, 0, s.c_str(), nullptr, b);
+		};
+		float nw = width(name, 7.6f, 0.9f), tw = width(title, 5.6f, 0.7f);
+		while (name.size() > 1 && nw > room) {
+			name.pop_back();
+			nw = width(name, 7.6f, 0.9f);
+		}
+		gui::text(vg, f, mm2px(2.f), y, name, 7.6f, gui::TXT, NVG_ALIGN_LEFT, 0.9f);
+		if (nw + tw + mm2px(1.5f) <= room)
+			gui::text(vg, f, size.x - mm2px(6.f), y - 0.3f, title, 5.6f, gui::DIM, NVG_ALIGN_RIGHT, 0.7f);
+	}
+};
+
+/** FOLDER: a part of the local folder (one or two levels deep), from the index - no new scan. */
+struct FolderField : OpaqueWidget {
+	Kiste* module = nullptr;
+	std::string cur() {
+		if (!module)
+			return "PUNK";
+		std::lock_guard<std::mutex> lq(module->qmx);
+		return module->folder;
+	}
+	void set(const std::string& f) {
+		if (!module)
+			return;
+		std::lock_guard<std::mutex> lq(module->qmx);
+		module->folder = f;
+	}
+	static std::string shown(const std::string& f) {
+		if (f.empty())
+			return "ALL";
+		std::string s = f;
+		size_t i = s.find('/');
+		if (i != std::string::npos)
+			s = s.substr(i + 1); // the second level: its own name
+		return upper(s);
+	}
+	void onButton(const ButtonEvent& e) override {
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT && module) {
+			Kiste* m = module;
+			Menu* menu = createMenu();
+			menu->addChild(createMenuLabel("FOLDER (a part of the local folder)"));
+			menu->addChild(createCheckMenuItem("All", "", [=]() { return cur().empty(); }, [=]() { set(""); }));
+			std::vector<std::string> fl = m->local.folders();
+			if (fl.empty())
+				menu->addChild(createMenuLabel(m->localDir.empty() ? "No local folder (right-click › Local folder)" : "No folders yet"));
+			// the first level; the second in a submenu
+			for (size_t i = 0; i < fl.size(); i++) {
+				const std::string top = fl[i];
+				if (top.find('/') != std::string::npos)
+					continue;
+				std::vector<std::string> subs;
+				for (size_t j = i + 1; j < fl.size() && fl[j].compare(0, top.size() + 1, top + "/") == 0; j++)
+					subs.push_back(fl[j]);
+				if (subs.empty())
+					menu->addChild(createCheckMenuItem(top, "", [=]() { return cur() == top; }, [=]() { set(top); }));
+				else
+					menu->addChild(createSubmenuItem(top, cur().compare(0, top.size(), top) == 0 ? CHECKMARK_STRING : "", [=](Menu* sub) {
+						sub->addChild(createCheckMenuItem("All of " + top, "", [=]() { return cur() == top; }, [=]() { set(top); }));
+						for (const std::string& sf : subs)
+							sub->addChild(createCheckMenuItem(sf.substr(top.size() + 1), "", [=]() { return cur() == sf; }, [=]() { set(sf); }));
+					}));
+			}
+			e.consume(this);
+			return;
+		}
+		OpaqueWidget::onButton(e);
+	}
+	void onHoverScroll(const HoverScrollEvent& e) override {
+		if (module && e.scrollDelta.y != 0.f) {
+			std::vector<std::string> fl = module->local.folders();
+			fl.insert(fl.begin(), "");
+			int i = 0;
+			std::string c = cur();
+			for (int k = 0; k < (int) fl.size(); k++)
+				if (fl[k] == c)
+					i = k;
+			i = clamp(i + (e.scrollDelta.y < 0.f ? 1 : -1), 0, (int) fl.size() - 1);
+			set(fl[i]);
+			e.consume(this);
+			return;
+		}
+		OpaqueWidget::onHoverScroll(e);
+	}
+	void draw(const DrawArgs& args) override {}
+	void drawLayer(const DrawArgs& args, int layer) override {
+		if (layer == 1)
+			KField::drawField(args.vg, box.size, shown(cur()), "FOLDER");
+		OpaqueWidget::drawLayer(args, layer);
 	}
 };
 
@@ -1780,8 +2131,12 @@ struct KisteWidget : ModuleWidget {
 		addParam(createLightParamCentered<Btn<0x2e, 0xc4, 0xb6>>(P(L::LOOP), module, Kiste::LOOP_PARAM, Kiste::LOOP_LIGHT));
 		addParam(createLightParamCentered<Btn<0x2e, 0xc4, 0xb6>>(P(L::BACK), module, Kiste::BACK_PARAM, Kiste::BACK_LIGHT));
 		addParam(createLightParamCentered<Btn<0x2e, 0xc4, 0xb6>>(P(L::KEEP), module, Kiste::KEEP_PARAM, Kiste::KEEP_LIGHT));
-		tabs(L::FIND, Kiste::FIND_PARAM, {"GROOVE", "BREAK", "MUSIC", "ANY"}, module);
+		field(L::FIND, Kiste::FIND_PARAM, NUM_FIND, "FIND", [](int i) { return std::string(FIND_NAMES[i]); }, module);
+		tabs(L::TIME, Kiste::TIME_PARAM, {"AUTO", "½", "1×", "×2"}, module);
 		tabs(L::SYNC, Kiste::SYNC_PARAM, {"STRETCH", "REPITCH", "SLICE", "FREE"}, module);
+		addParam(createParamCentered<GSmallKnob>(P(L::POS), module, Kiste::POS_PARAM));
+		addParam(createParamCentered<GSmallKnob>(P(L::BARSK), module, Kiste::BARS_PARAM));
+		addParam(createLightParamCentered<Latch<0x2e, 0xc4, 0xb6>>(P(L::REV), module, Kiste::REV_PARAM, Kiste::REV_LIGHT));
 		const float* padAt[NUM_PADS] = {L::PAD1, L::PAD2, L::PAD3, L::PAD4, L::PAD5, L::PAD6, L::PAD7, L::PAD8};
 		for (int i = 0; i < NUM_PADS; i++) {
 			PadButton* b = createLightParamCentered<PadButton>(P(padAt[i]), module, Kiste::PAD_PARAM + i, Kiste::PAD_LIGHT + i);
@@ -1792,13 +2147,11 @@ struct KisteWidget : ModuleWidget {
 
 		field(L::GENRE, Kiste::GENRE_PARAM, NUM_GENRES, "GENRE", [](int i) { return std::string(GENRE_NAMES[i]); }, module);
 		field(L::DECADE, Kiste::DECADE_PARAM, NUM_DECADES, "DECADE", [](int i) { return decadeName(i); }, module);
-		field(L::BARS, Kiste::BARS_PARAM, 4, "BARS", [](int i) { return std::string(BARS_NAMES[i]); }, module);
 		field(L::SOURCE, Kiste::SOURCE_PARAM, 3, "SOURCE", [](int i) { return std::string(SOURCE_NAMES[i]); }, module);
-
-		Platter* pl = new Platter;
-		pl->module = module;
-		box(pl, L::RECORD);
-		addChild(pl);
+		FolderField* ff = createWidget<FolderField>(Vec());
+		box(ff, L::FOLDER);
+		ff->module = module;
+		addChild(ff);
 
 		addParam(createParamCentered<GSmallKnob>(P(L::RARE), module, Kiste::RARE_PARAM));
 		addParam(createParamCentered<GSmallKnob>(P(L::FILTER), module, Kiste::FILTER_PARAM));
@@ -1823,7 +2176,7 @@ struct KisteWidget : ModuleWidget {
 		    {L::KLOW_IN, Kiste::KLOW_INPUT},    {L::KMID_IN, Kiste::KMID_INPUT}, {L::KHIGH_IN, Kiste::KHIGH_INPUT},
 		    {L::PI1, Kiste::PAD_INPUT + 0},     {L::PI2, Kiste::PAD_INPUT + 1}, {L::PI3, Kiste::PAD_INPUT + 2},
 		    {L::PI4, Kiste::PAD_INPUT + 3},     {L::PI5, Kiste::PAD_INPUT + 4}, {L::PI6, Kiste::PAD_INPUT + 5},
-		    {L::PI7, Kiste::PAD_INPUT + 6},     {L::PI8, Kiste::PAD_INPUT + 7}};
+		    {L::PI7, Kiste::PAD_INPUT + 6},     {L::PI8, Kiste::PAD_INPUT + 7}, {L::POS_IN, Kiste::POS_INPUT}};
 		for (const auto& in : ins)
 			addInput(createInputCentered<PJ301MPort>(P(in.first), module, in.second));
 		addOutput(createOutputCentered<PJ301MPort>(P(L::OUT_L), module, Kiste::L_OUTPUT));
@@ -1838,7 +2191,7 @@ struct KisteWidget : ModuleWidget {
 		addParam(t);
 	}
 	void field(const float* f, int id, int n, const std::string& title, std::function<std::string(int)> name, Kiste* module) {
-		genra_look::ParamField* pf = createParam<genra_look::ParamField>(Vec(), module, id);
+		KField* pf = createParam<KField>(Vec(), module, id);
 		pf->box.pos = mm2px(Vec(f[0], f[1]));
 		pf->box.size = mm2px(Vec(f[2], f[3]));
 		pf->count = n;
@@ -1884,13 +2237,19 @@ struct KisteWidget : ModuleWidget {
 			m->online = v;
 			m->saveSettings();
 		}));
-		menu->addChild(createMenuItem("Local folder …", m->localDir.empty() ? "not chosen" : system::getFilename(m->localDir), [=]() {
-			char* p = osdialog_file(OSDIALOG_OPEN_DIR, m->localDir.empty() ? nullptr : m->localDir.c_str(), nullptr, nullptr);
-			if (p) {
-				m->localDir = p;
-				std::free(p);
-				m->saveSettings();
-				m->local.start(m->localDir, false);
+		menu->addChild(createSubmenuItem("Local folder", m->localDir.empty() ? "not chosen" : system::getFilename(m->localDir), [=](Menu* sub) {
+			sub->addChild(createMenuItem("Choose a folder …", "", [=]() {
+				char* p = osdialog_file(OSDIALOG_OPEN_DIR, m->localDir.empty() ? nullptr : m->localDir.c_str(), nullptr, nullptr);
+				if (p) {
+					m->useLocalDir(p);
+					std::free(p);
+				}
+			}));
+			if (!m->recentDirs.empty()) {
+				sub->addChild(new MenuSeparator);
+				sub->addChild(createMenuLabel("Chosen before (each keeps its index: no new scan)"));
+				for (const std::string& d : m->recentDirs)
+					sub->addChild(createCheckMenuItem(d, "", [=]() { return m->localDir == d; }, [=]() { m->useLocalDir(d); }));
 			}
 		}));
 		if (!m->localDir.empty())
@@ -1909,6 +2268,16 @@ struct KisteWidget : ModuleWidget {
 		menu->addChild(createMenuItem("Open the keep folder", "", [=]() {
 			system::createDirectories(m->keepDir);
 			system::openDirectory(m->keepDir);
+		}));
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createMenuLabel("PADS"));
+		menu->addChild(createSubmenuItem("Clear all pads", "", [=](Menu* sub) {
+			sub->addChild(createMenuItem("Yes, clear all 8 pads", "", [=]() {
+				std::lock_guard<std::mutex> lk(m->wmx);
+				for (int i = 0; i < NUM_PADS; i++)
+					m->padCmds.push_back({Kiste::PC_CLEAR, i});
+				m->wcv.notify_all();
+			}));
 		}));
 		menu->addChild(new MenuSeparator);
 		menu->addChild(createMenuLabel("PLAYING"));

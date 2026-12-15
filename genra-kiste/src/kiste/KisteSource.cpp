@@ -356,7 +356,41 @@ bool archiveDig(const Query& q, std::mt19937& rng, Meta& out, int& loosen, std::
 }
 
 // ------------------------------------------------------------------------------------------------ the own folder
-static std::string indexPath() { return asset::user("GenraKiste/index.tsv"); }
+std::string indexPathFor(const std::string& dir) {
+	// a short name from the folder's path (FNV-1a)
+	uint64_t h = 1469598103934665603ULL;
+	for (unsigned char c : dir)
+		h = (h ^ c) * 1099511628211ULL;
+	std::string p = asset::user(string::f("GenraKiste/index-%016llx.tsv", (unsigned long long) h));
+	// 2.1 kept one index for one folder: it becomes that folder's own
+	std::string old = asset::user("GenraKiste/index.tsv");
+	if (!system::isFile(p) && system::isFile(old)) {
+		std::ifstream in(old);
+		std::string line;
+		bool mine = std::getline(in, line) && line == "KISTE2\t" + dir;
+		in.close();
+		if (mine)
+			system::rename(old, p);
+	}
+	return p;
+}
+
+std::string relPath(const std::string& root, const std::string& path) {
+	if (root.empty() || path.size() <= root.size() + 1)
+		return "";
+	auto norm = [](std::string s) {
+		for (char& c : s)
+			if (c == '\\')
+				c = '/';
+		return s;
+	};
+	std::string r = norm(root), p = norm(path);
+	while (!r.empty() && r.back() == '/')
+		r.pop_back();
+	if (p.compare(0, r.size(), r) != 0 || p[r.size()] != '/')
+		return "";
+	return p.substr(r.size() + 1);
+}
 
 void LocalIndex::halt() {
 	stop = true;
@@ -371,6 +405,7 @@ void LocalIndex::start(const std::string& dir, bool fresh) {
 		std::lock_guard<std::mutex> lk(mx);
 		files.clear();
 		root = dir;
+		folderCacheFor = (size_t) -1;
 	}
 	count = 0;
 	complete = false;
@@ -386,8 +421,9 @@ void LocalIndex::run(std::string dir, bool fresh) {
 	std::set<std::string> doneDirs;
 	bool finished = false;
 	std::vector<Entry> found;
+	const std::string indexPath = indexPathFor(dir);
 	if (!fresh) {
-		std::ifstream in(indexPath());
+		std::ifstream in(indexPath);
 		std::string line;
 		bool same = false;
 		if (std::getline(in, line))
@@ -418,13 +454,13 @@ void LocalIndex::run(std::string dir, bool fresh) {
 		scanning = false;
 		return;
 	}
-	system::createDirectories(system::getDirectory(indexPath()));
+	system::createDirectories(system::getDirectory(indexPath));
 	std::ofstream out;
 	if (fresh || (found.empty() && doneDirs.empty())) {
-		out.open(indexPath(), std::ios::trunc);
+		out.open(indexPath, std::ios::trunc);
 		out << "KISTE2\t" << dir << "\n";
 	} else
-		out.open(indexPath(), std::ios::app);
+		out.open(indexPath, std::ios::app);
 	// depth first; a folder is marked done after all below it
 	struct Frame {
 		std::string dir;
@@ -483,13 +519,16 @@ bool LocalIndex::pick(const Query& q, std::mt19937& rng, std::string& path, int&
 	std::lock_guard<std::mutex> lk(mx);
 	if (files.empty())
 		return false;
+	std::string pre = q.folder.empty() ? "" : q.folder + "/";
+	auto inFolder = [&](const Entry& e) { return pre.empty() || relPath(root, e.path).compare(0, pre.size(), pre) == 0; };
+	// the folder is kept; the decade, then the genre give way
 	for (loosen = 0; loosen < 3; loosen++) {
 		int g = loosen >= 2 ? 0 : q.genre, d = loosen >= 1 ? 0 : q.decade;
 		if ((loosen == 1 && q.decade == 0) || (loosen == 2 && q.genre == 0))
 			continue;
 		std::vector<size_t> c;
 		for (size_t i = 0; i < files.size(); i++)
-			if ((g == 0 || files[i].genre == g) && (d == 0 || files[i].decade == d))
+			if ((g == 0 || files[i].genre == g) && (d == 0 || files[i].decade == d) && inFolder(files[i]))
 				c.push_back(i);
 		if (c.empty())
 			continue;
@@ -497,6 +536,26 @@ bool LocalIndex::pick(const Query& q, std::mt19937& rng, std::string& path, int&
 		return true;
 	}
 	return false;
+}
+
+std::vector<std::string> LocalIndex::folders() {
+	std::lock_guard<std::mutex> lk(mx);
+	if (folderCacheFor == files.size())
+		return folderCache;
+	std::set<std::string> s;
+	for (const Entry& e : files) {
+		std::string r = relPath(root, e.path);
+		size_t a = r.find('/');
+		if (a == std::string::npos)
+			continue;
+		s.insert(r.substr(0, a));
+		size_t b = r.find('/', a + 1);
+		if (b != std::string::npos)
+			s.insert(r.substr(0, b));
+	}
+	folderCache.assign(s.begin(), s.end());
+	folderCacheFor = files.size();
+	return folderCache;
 }
 
 } // namespace kiste

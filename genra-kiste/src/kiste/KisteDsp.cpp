@@ -206,6 +206,375 @@ static float percentile(std::vector<float> v, float q) {
 	return v[k];
 }
 
+// ------------------------------------------------------------------------------------------------ form and harmony
+const char* const NOTE_NAMES[12] = {"C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"};
+
+std::string chordName(int c) {
+	if (c < 0 || c >= 24)
+		return "";
+	return std::string(NOTE_NAMES[c % 12]) + (c >= 12 ? "m" : "");
+}
+
+std::string keyName(int k) {
+	if (k < 0 || k >= 24)
+		return "";
+	std::string n = NOTE_NAMES[k % 12];
+	for (char& ch : n)
+		ch = (char) std::toupper((unsigned char) ch);
+	return n + (k >= 12 ? " MIN" : " MAJ");
+}
+
+int Analysis::barOfBeat(int b) const {
+	if (barBeat.empty())
+		return -1;
+	if (b < barBeat.front())
+		return 0;
+	int i = (int) (std::upper_bound(barBeat.begin(), barBeat.end(), b) - barBeat.begin()) - 1;
+	return std::max(0, i);
+}
+
+int Analysis::partOfBeat(int b) const {
+	int bar = barOfBeat(b);
+	if (bar < 0)
+		return -1;
+	for (int i = 0; i < (int) parts.size(); i++)
+		if (bar >= parts[i].startBar && bar < parts[i].endBar)
+			return i;
+	return parts.empty() ? -1 : (bar < parts.front().startBar ? 0 : (int) parts.size() - 1);
+}
+
+int Analysis::barAt(double pos) const {
+	if (barBeat.empty())
+		return -1;
+	int lo = 0, hi = (int) barBeat.size() - 1, r = -1;
+	while (lo <= hi) {
+		int m = (lo + hi) / 2;
+		if (beats[barBeat[m]] <= pos)
+			r = m, lo = m + 1;
+		else
+			hi = m - 1;
+	}
+	return r;
+}
+
+/** An in-place radix-2 FFT (n a power of two). */
+static void fft(std::vector<float>& re, std::vector<float>& im) {
+	size_t n = re.size();
+	for (size_t i = 1, j = 0; i < n; i++) {
+		size_t bit = n >> 1;
+		for (; j & bit; bit >>= 1)
+			j ^= bit;
+		j ^= bit;
+		if (i < j)
+			std::swap(re[i], re[j]), std::swap(im[i], im[j]);
+	}
+	for (size_t len = 2; len <= n; len <<= 1) {
+		double ang = -2 * M_PI / len;
+		float wr = (float) std::cos(ang), wi = (float) std::sin(ang);
+		for (size_t i = 0; i < n; i += len) {
+			float cr = 1.f, ci = 0.f;
+			for (size_t k = 0; k < len / 2; k++) {
+				size_t a = i + k, b = i + k + len / 2;
+				float tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+				re[b] = re[a] - tr, im[b] = im[a] - ti;
+				re[a] += tr, im[a] += ti;
+				float nr = cr * wr - ci * wi;
+				ci = cr * wi + ci * wr, cr = nr;
+			}
+		}
+	}
+}
+
+struct ChromaFrame {
+	double center; // source samples
+	float c[12];
+};
+
+/** The 12 pitch classes of the record, a frame every 2048 samples of a mono copy at about 11 kHz (4096-point FFT). */
+static std::vector<ChromaFrame> chromaFrames(const Audio& a) {
+	std::vector<ChromaFrame> out;
+	int ds = std::max(1, (int) std::lround(a.sr / 11025.0));
+	double dsr = a.sr / ds;
+	std::vector<float> m;
+	{
+		Biquad f1, f2;
+		f1.lp(dsr * 0.42, a.sr), f2.lp(dsr * 0.42, a.sr);
+		m.reserve(a.frames() / ds + 1);
+		for (size_t i = 0; i < a.frames(); i++) {
+			float x = a.R.empty() ? a.L[i] : 0.5f * (a.L[i] + a.R[i]);
+			float y = f2.process(f1.process(x));
+			if (i % ds == 0)
+				m.push_back(y);
+		}
+	}
+	const int N = 4096, HOPF = 2048;
+	std::vector<float> win(N);
+	for (int i = 0; i < N; i++)
+		win[i] = 0.5f - 0.5f * (float) std::cos(2 * M_PI * i / N);
+	std::vector<int> pcOf(N / 2, -1); // which pitch class each bin feeds (60 Hz .. 2.1 kHz)
+	for (int k = 1; k < N / 2; k++) {
+		double f = k * dsr / N;
+		if (f < 60 || f > 2100)
+			continue;
+		double midi = 69 + 12 * std::log2(f / 440.0);
+		pcOf[k] = (((int) std::lround(midi)) % 12 + 12) % 12;
+	}
+	std::vector<float> re(N), im(N);
+	for (size_t s0 = 0; s0 + N <= m.size(); s0 += HOPF) {
+		ChromaFrame fr;
+		fr.center = (s0 + N / 2.0) * ds;
+		for (int p = 0; p < 12; p++)
+			fr.c[p] = 0.f;
+		for (int i = 0; i < N; i++)
+			re[i] = m[s0 + i] * win[i], im[i] = 0.f;
+		fft(re, im);
+		for (int k = 1; k < N / 2; k++)
+			if (pcOf[k] >= 0)
+				fr.c[pcOf[k]] += std::sqrt(std::sqrt(re[k] * re[k] + im[k] * im[k])); // (compressed)
+		out.push_back(fr);
+	}
+	return out;
+}
+
+/** How much the harmony changes at each beat (0 .. 1): the pitch classes of the beat before against this one. */
+static std::vector<double> beatChange(const std::vector<ChromaFrame>& frames, const Analysis& an) {
+	size_t nb = an.beats.size();
+	std::vector<std::vector<double>> bc(nb, std::vector<double>(12, 0.0));
+	size_t j = 0;
+	for (const ChromaFrame& fr : frames) {
+		while (j + 1 < nb && an.beats[j + 1] <= fr.center)
+			j++;
+		if (fr.center < an.beats[0] || j + 1 >= nb)
+			continue;
+		for (int p = 0; p < 12; p++)
+			bc[j][p] += fr.c[p];
+	}
+	std::vector<double> ch(nb, 0.0);
+	for (size_t b = 1; b < nb; b++) {
+		double sxy = 0, sxx = 0, syy = 0;
+		for (int p = 0; p < 12; p++)
+			sxy += bc[b - 1][p] * bc[b][p], sxx += bc[b - 1][p] * bc[b - 1][p], syy += bc[b][p] * bc[b][p];
+		ch[b] = sxx > 0 && syy > 0 ? 1.0 - sxy / std::sqrt(sxx * syy) : 0.0;
+	}
+	return ch;
+}
+
+/** The bars, the 12 pitch classes of each, chords, the key and the parts of the song (after the beats). */
+static void analyseForm(const std::vector<ChromaFrame>& frames, Analysis& an) {
+	an.barBeat.clear(), an.barChroma.clear(), an.barChord.clear(), an.parts.clear();
+	an.key = -1, an.chorusLabel = -1;
+	for (int b = 0; b + 4 < (int) an.beats.size(); b++)
+		if ((((b - an.downPhase) % 4) + 4) % 4 == 0)
+			an.barBeat.push_back(b);
+	int nBars = (int) an.barBeat.size();
+	if (nBars < 2)
+		return;
+	std::vector<std::vector<double>> acc(nBars, std::vector<double>(12, 0.0));
+	for (const ChromaFrame& fr : frames) {
+		int bar = an.barAt(fr.center);
+		if (bar < 0 || bar >= nBars || fr.center >= an.beats[an.barBeat[bar] + 4])
+			continue;
+		for (int p = 0; p < 12; p++)
+			acc[bar][p] += fr.c[p];
+	}
+	an.barChroma.assign(nBars, std::vector<float>(12, 0.f));
+	std::vector<double> total(12, 0.0);
+	for (int b = 0; b < nBars; b++) {
+		double s = 0;
+		for (int p = 0; p < 12; p++)
+			s += acc[b][p];
+		for (int p = 0; p < 12; p++) {
+			an.barChroma[b][p] = s > 0 ? (float) (acc[b][p] / s) : 0.f;
+			total[p] += acc[b][p];
+		}
+	}
+	// ---- the key (Krumhansl-Kessler profiles)
+	{
+		static const double MAJ[12] = {6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88};
+		static const double MIN[12] = {6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17};
+		auto corr = [&](const double* prof, int rot) {
+			double mx = 0, my = 0;
+			for (int i = 0; i < 12; i++)
+				mx += total[(i + rot) % 12], my += prof[i];
+			mx /= 12, my /= 12;
+			double sxy = 0, sxx = 0, syy = 0;
+			for (int i = 0; i < 12; i++) {
+				double dx = total[(i + rot) % 12] - mx, dy = prof[i] - my;
+				sxy += dx * dy, sxx += dx * dx, syy += dy * dy;
+			}
+			return sxx > 0 && syy > 0 ? sxy / std::sqrt(sxx * syy) : 0.0;
+		};
+		double best = 0.45; // below: no clear key
+		for (int r = 0; r < 12; r++) {
+			double c = corr(MAJ, r);
+			if (c > best)
+				best = c, an.key = r;
+			c = corr(MIN, r);
+			if (c > best)
+				best = c, an.key = 12 + r;
+		}
+	}
+	// ---- a chord per bar (major and minor triads)
+	an.barChord.assign(nBars, -1);
+	for (int b = 0; b < nBars; b++) {
+		const std::vector<float>& c = an.barChroma[b];
+		float mx = *std::max_element(c.begin(), c.end());
+		if (mx < 1.6f / 12.f) // flat: no chord to name (drums, noise)
+			continue;
+		double best = -1;
+		for (int ch = 0; ch < 24; ch++) {
+			int r = ch % 12, third = ch < 12 ? 4 : 3;
+			double sc = c[r] * 1.0 + c[(r + third) % 12] * 0.8 + c[(r + 7) % 12] * 0.8 - 0.25 * (c[(r + (ch < 12 ? 3 : 4)) % 12]);
+			if (sc > best)
+				best = sc, an.barChord[b] = ch;
+		}
+	}
+	// ---- the parts: bars alike (pitch classes and sound), a change where the music changes
+	if (nBars < 12)
+		return;
+	std::vector<std::vector<float>> tim(nBars, std::vector<float>(4, 0.f));
+	{
+		std::vector<float> mean4(4, 0.f);
+		for (int b = 0; b < nBars; b++) {
+			size_t h0 = (size_t) (an.beats[an.barBeat[b]] / an.hop), h1 = (size_t) (an.beats[an.barBeat[b] + 4] / an.hop);
+			h1 = std::min(h1, an.eLow.size());
+			if (h1 <= h0)
+				continue;
+			double l = 0, md = 0, hi = 0;
+			for (size_t h = h0; h < h1; h++)
+				l += an.eLow[h], md += an.eMid[h], hi += an.eHigh[h];
+			double n = (double) (h1 - h0);
+			tim[b][0] = (float) std::log10(l / n + 1e-10);
+			tim[b][1] = (float) std::log10(md / n + 1e-10);
+			tim[b][2] = (float) std::log10(hi / n + 1e-10);
+			tim[b][3] = (float) std::log10((l + md + hi) / n + 1e-10);
+			for (int k = 0; k < 4; k++)
+				mean4[k] += tim[b][k] / nBars;
+		}
+		for (auto& t : tim)
+			for (int k = 0; k < 4; k++)
+				t[k] -= mean4[k];
+	}
+	auto sim = [&](int i, int j) {
+		const std::vector<float>&x = an.barChroma[i], &y = an.barChroma[j];
+		double sxy = 0, sxx = 0, syy = 0;
+		for (int p = 0; p < 12; p++)
+			sxy += x[p] * y[p], sxx += x[p] * x[p], syy += y[p] * y[p];
+		double c = sxx > 0 && syy > 0 ? sxy / std::sqrt(sxx * syy) : 0;
+		double d = 0;
+		for (int k = 0; k < 4; k++)
+			d += (tim[i][k] - tim[j][k]) * (tim[i][k] - tim[j][k]);
+		return 0.55 * c + 0.45 * std::exp(-d / (2 * 0.25 * 0.25));
+	};
+	std::vector<std::vector<double>> S(nBars, std::vector<double>(nBars));
+	for (int i = 0; i < nBars; i++)
+		for (int j = i; j < nBars; j++)
+			S[i][j] = S[j][i] = sim(i, j);
+	// novelty: a checkerboard of 4 bars on each side
+	const int K = 4;
+	std::vector<double> nov(nBars, 0.0);
+	for (int i = K; i <= nBars - K; i++) {
+		double v = 0;
+		for (int x = -K; x < K; x++)
+			for (int y = -K; y < K; y++) {
+				double w = ((x < 0) == (y < 0)) ? 1.0 : -1.0;
+				v += w * S[i + x][i + y];
+			}
+		nov[i] = v / (4.0 * K * K);
+	}
+	double mu = 0, sd = 0;
+	int cnt = 0;
+	for (int i = K; i <= nBars - K; i++)
+		mu += nov[i], cnt++;
+	mu /= std::max(1, cnt);
+	for (int i = K; i <= nBars - K; i++)
+		sd += (nov[i] - mu) * (nov[i] - mu);
+	sd = std::sqrt(sd / std::max(1, cnt));
+	std::vector<int> cut;
+	cut.push_back(0);
+	// peaks, strongest first, at least 4 bars apart; a peak next to a 2-bar grid moves onto it
+	std::vector<int> cand;
+	for (int i = K; i <= nBars - K; i++)
+		if (nov[i] > mu + 0.6 * sd && nov[i] >= nov[i - 1] && (i + 1 >= nBars || nov[i] >= nov[i + 1]))
+			cand.push_back(i);
+	std::sort(cand.begin(), cand.end(), [&](int x, int y) { return nov[x] > nov[y]; });
+	std::vector<int> chosen;
+	for (int c : cand) {
+		bool near = c < 4 || c > nBars - 4;
+		for (int q : chosen)
+			if (std::abs(q - c) < 4)
+				near = true;
+		if (!near)
+			chosen.push_back(c);
+	}
+	std::sort(chosen.begin(), chosen.end());
+	for (int c : chosen)
+		cut.push_back(c);
+	cut.push_back(nBars);
+	for (size_t i = 0; i + 1 < cut.size(); i++) {
+		Part p;
+		p.startBar = cut[i], p.endBar = cut[i + 1];
+		an.parts.push_back(p);
+	}
+	// labels: a part like an earlier one (bar by bar along it) gets its letter
+	auto partSim = [&](const Part& x, const Part& y) {
+		int n = std::min(x.endBar - x.startBar, y.endBar - y.startBar);
+		double s = 0;
+		for (int k = 0; k < n; k++)
+			s += S[x.startBar + k][y.startBar + k];
+		double lenMatch = (double) n / std::max(x.endBar - x.startBar, y.endBar - y.startBar);
+		return n > 0 ? s / n * (0.8 + 0.2 * lenMatch) : 0.0;
+	};
+	std::vector<double> off;
+	for (size_t i = 0; i < an.parts.size(); i++)
+		for (size_t j = i + 1; j < an.parts.size(); j++)
+			off.push_back(partSim(an.parts[i], an.parts[j]));
+	double thr = 0.8;
+	if (!off.empty()) {
+		double om = 0, os = 0;
+		for (double v : off)
+			om += v;
+		om /= off.size();
+		for (double v : off)
+			os += (v - om) * (v - om);
+		os = std::sqrt(os / off.size());
+		thr = std::max(0.7, std::min(0.93, om + 0.4 * os));
+	}
+	std::vector<int> firstOf; // a part per label (its first)
+	for (size_t i = 0; i < an.parts.size(); i++) {
+		int lab = -1;
+		double best = thr;
+		for (size_t l = 0; l < firstOf.size(); l++) {
+			double v = partSim(an.parts[i], an.parts[firstOf[l]]);
+			if (v > best)
+				best = v, lab = (int) l;
+		}
+		if (lab < 0) {
+			lab = (int) firstOf.size();
+			firstOf.push_back((int) i);
+		}
+		an.parts[i].label = lab;
+	}
+	// the chorus (a guess): the label heard most often, the loudest of those
+	double bestC = 0;
+	for (size_t l = 0; l < firstOf.size(); l++) {
+		int n = 0;
+		double loud = 0;
+		for (const Part& p : an.parts)
+			if (p.label == (int) l) {
+				n++;
+				for (int b = p.startBar; b < p.endBar; b++)
+					loud += tim[b][3];
+				loud /= std::max(1, p.endBar - p.startBar);
+			}
+		if (n < 2)
+			continue;
+		double sc = n + loud * 2.0;
+		if (an.chorusLabel < 0 || sc > bestC)
+			bestC = sc, an.chorusLabel = (int) l;
+	}
+}
+
 void analyse(const Audio& a, Analysis& an) {
 	an = Analysis();
 	an.sr = a.sr;
@@ -216,22 +585,26 @@ void analyse(const Audio& a, Analysis& an) {
 	if (H < 400)
 		return;
 	// ---- band energies per hop
-	Biquad lp1, lp2, hm1, lm1, hh1, hh2;
+	Biquad lp1, lp2, hm1, lm1, hh1, hh2, pr1, pr2;
 	lp1.lp(150, a.sr), lp2.lp(150, a.sr);
 	hm1.hp(200, a.sr), lm1.lp(2500, a.sr);
 	hh1.hp(5000, a.sr), hh2.hp(5000, a.sr);
+	pr1.hp(1000, a.sr), pr2.lp(4000, a.sr); // the voice's presence
 	an.eLow.resize(H), an.eMid.resize(H), an.eHigh.resize(H);
+	std::vector<float> ePres(H);
 	for (size_t h = 0; h < H; h++) {
-		double sl = 0, sm = 0, sh = 0;
+		double sl = 0, sm = 0, sh = 0, sp = 0;
 		for (int k = 0; k < hop; k++) {
 			size_t i = h * hop + k;
 			float x = a.R.empty() ? a.L[i] : 0.5f * (a.L[i] + a.R[i]);
 			float l = lp2.process(lp1.process(x));
 			float m = lm1.process(hm1.process(x));
 			float hi = hh2.process(hh1.process(x));
-			sl += l * l, sm += m * m, sh += hi * hi;
+			float pv = pr2.process(pr1.process(x));
+			sl += l * l, sm += m * m, sh += hi * hi, sp += pv * pv;
 		}
 		an.eLow[h] = (float) (sl / hop), an.eMid[h] = (float) (sm / hop), an.eHigh[h] = (float) (sh / hop);
+		ePres[h] = (float) (sp / hop);
 	}
 	// ---- onset strength per band: positive difference of log energy (against the max of the two hops before)
 	auto flux = [&](const std::vector<float>& e, std::vector<float>& f) {
@@ -339,9 +712,11 @@ void analyse(const Audio& a, Analysis& an) {
 	}
 	if (an.beats.size() < 9)
 		return;
-	// ---- downbeats: kick on 1 (and 3), snare on 2 and 4
+	// ---- downbeats: kick on 1 (and 3), snare on 2 and 4; kick on 1 and 3 alike leaves 1 or 3 open - the harmony
+	// decides then (chords change on the one)
+	std::vector<ChromaFrame> frames = chromaFrames(a);
 	{
-		double bestP = -1;
+		double bestP = -1, ds[4] = {0, 0, 0, 0};
 		for (int ph = 0; ph < 4; ph++) {
 			double s = 0;
 			for (size_t i = 0; i < an.beats.size(); i++) {
@@ -358,9 +733,20 @@ void analyse(const Audio& a, Analysis& an) {
 				else
 					s += 0.8 * an.fMid[h] + 0.3 * an.fHigh[h];
 			}
+			ds[ph] = s;
 			if (s > bestP)
 				bestP = s, an.downPhase = ph;
 		}
+		std::vector<double> ch = beatChange(frames, an);
+		double hs[4] = {0, 0, 0, 0};
+		int hn[4] = {0, 0, 0, 0};
+		for (size_t i = 1; i < ch.size(); i++)
+			hs[i % 4] += ch[i], hn[i % 4]++;
+		for (int ph = 0; ph < 4; ph++)
+			hs[ph] /= std::max(1, hn[ph]);
+		int pd = an.downPhase, alt = (pd + 2) % 4;
+		if (ds[alt] > 0.6 * ds[pd] && hs[alt] > hs[pd] * 1.25 + 0.002)
+			an.downPhase = alt;
 	}
 	// ---- loop places per BARS and FIND
 	{
@@ -371,6 +757,11 @@ void analyse(const Audio& a, Analysis& an) {
 		for (size_t h = 0; h < H; h++)
 			energy[h] = an.eLow[h] + an.eMid[h] + an.eHigh[h];
 		float eMed = percentile(energy, 0.5f);
+		float presMean = mean(ePres, 0, H) + 1e-12f;
+		double lsS = 0;
+		for (size_t h = 0; h < H; h++)
+			lsS += an.eLow[h] / (energy[h] + 1e-12f);
+		float lowShareMean = (float) (lsS / H) + 1e-6f;
 		std::mt19937 rng(77);
 		const int BARS[3] = {1, 2, 4};
 		for (int bi = 0; bi < 3; bi++) {
@@ -406,6 +797,24 @@ void analyse(const Audio& a, Analysis& an) {
 				all[F_MUSIC].push_back(p);
 				p.score = 0.5f + std::uniform_real_distribution<float>(0.f, 1.f)(rng) * reg;
 				all[F_ANY].push_back(p);
+				// VOCAL: the voice's band strong and held (few mid onsets) - rough, without stems
+				float pres = mean(ePres, h0, h1) / presMean;
+				float midHits = mean(an.fMid, h0, h1) / mM;
+				p.score = pres * pres * (0.6f + 0.4f * std::min(music, 2.f)) / (0.4f + 0.6f * midHits) * (0.5f + 0.5f * reg) * loud;
+				all[F_VOCAL].push_back(p);
+				// NO DRUMS: stricter than MUSIC; a place with clear drums is left out
+				if (drum < 0.6f) {
+					p.score = music / (0.05f + drum * drum) * loud;
+					all[F_NODRUMS].push_back(p);
+				}
+				// BASS: the low end's share high and held (a bass line, not only kicks)
+				double ls = 0;
+				for (size_t h = h0; h < h1; h++)
+					ls += an.eLow[h] / (energy[h] + 1e-12f);
+				float lowShare = (float) (ls / (h1 - h0)) / lowShareMean;
+				float lowHits = mean(an.fLow, h0, h1) / mL;
+				p.score = lowShare * lowShare / (0.5f + 0.5f * lowHits) * (0.5f + 0.5f * reg) * loud;
+				all[F_BASS].push_back(p);
 			}
 			for (int f = 0; f < NUM_FIND; f++) {
 				std::vector<Place>& v = all[f];
@@ -425,7 +834,40 @@ void analyse(const Audio& a, Analysis& an) {
 			}
 		}
 	}
+	analyseForm(frames, an);
 	an.ok = true;
+}
+
+bool makeLoopT(const Analysis& an, int beat, int bars, float tf, Loop& out) {
+	if (std::fabs(tf - 1.f) < 0.01f)
+		return makeLoop(an, beat, bars, out);
+	int nb = 4 * bars;
+	double step = 1.0 / tf; // the record's beats per loop beat
+	if (beat < 0 || beat + nb * step >= (double) an.beats.size() - 1e-9)
+		return false;
+	out.beatPos.resize(nb + 1);
+	for (int k = 0; k <= nb; k++) {
+		double sb = beat + k * step;
+		int i = (int) std::floor(sb);
+		double f = sb - i;
+		out.beatPos[k] = i + 1 < (int) an.beats.size() ? an.beats[i] + f * (an.beats[i + 1] - an.beats[i]) : an.beats[i];
+	}
+	out.bars = bars;
+	out.beat = beat;
+	return true;
+}
+
+float autoTempo(float recordBpm, float target) {
+	if (target <= 1.f || recordBpm <= 1.f)
+		return 1.f;
+	float best = 1.f;
+	double bd = std::fabs(std::log2(recordBpm / target)) - 0.08; // (1x wins a near tie)
+	for (float tf : {0.5f, 2.f}) {
+		double d = std::fabs(std::log2(recordBpm * tf / target));
+		if (d < bd)
+			bd = d, best = tf;
+	}
+	return best;
 }
 
 bool makeLoop(const Analysis& an, int beat, int bars, Loop& out) {
@@ -576,7 +1018,12 @@ bool renderStretched(const Audio& a, const Loop& lp, double offsetBeats, double 
 	std::vector<std::vector<float>> o(ch, std::vector<float>(outN));
 	try {
 		signalsmith::stretch::SignalsmithStretch<float> st;
-		st.presetDefault(ch, a.sr);
+		// a big jump (over 25 %): shorter blocks, twice as dense, so it does not flutter; else as before
+		double jump = std::fabs(std::log(ratio));
+		if (jump > std::log(1.25))
+			st.configure(ch, (int) (a.sr * 0.09), (int) (a.sr * 0.012));
+		else
+			st.presetDefault(ch, a.sr);
 		st.setTransposeSemitones((float) semis);
 		std::vector<float*> ib(ch), ob(ch);
 		for (int c = 0; c < ch; c++)
