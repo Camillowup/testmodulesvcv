@@ -14,6 +14,10 @@ schmal wie möglich. Alle Dropdown-Felder wechseln auch per Mausrad.
 
 ## Stand
 
+- 17.12.2026: **GENRA Hirn 2.0.0** (Ordner `genra-hirn/`): HIRN, die KI neben GENRA CHOP (Entwurf 1). Lernt Stil, BPM und
+  Sample-Ordner aus Bastians Entscheidungen, schlägt vor (ERA/STYLE-Felder und BPM von GENRA CHOP), UNDO, FORGET.
+  Von aussen: den Ordner kann HIRN nur anzeigen, nicht laden. Später: 9. Seite in MAP-PUSH.
+
 Zurzeit keine Module (2.8.0): MATH, KURBEL, SWARM, LIED, CANTA, MIAOU, SAURUS, FUMI, KESSEL und KESSEL FX sind getestet
 und mit GENRA 2.38.0 nach GENRA Instruments umgezogen. Ihre offenen Punkte (CANTA: „Arme hoch im Refrain“ und
 Verbeugung am Ende; KESSEL: MIDI-Eingang im Modul) stehen jetzt in der Merkliste im GENRA-Repo.

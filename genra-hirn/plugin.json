@@ -1,0 +1,26 @@
+{
+  "slug": "GenraHirn",
+  "name": "GENRA Hirn",
+  "version": "2.0.0",
+  "license": "GPL-3.0-only",
+  "brand": "Genra",
+  "author": "Bastian Ofner",
+  "authorEmail": "",
+  "authorUrl": "https://github.com/Camillowup",
+  "pluginUrl": "https://github.com/Camillowup/testmodulesvcv/tree/main/genra-hirn",
+  "manualUrl": "https://github.com/Camillowup/testmodulesvcv/blob/main/genra-hirn/README.md",
+  "sourceUrl": "https://github.com/Camillowup/testmodulesvcv",
+  "donateUrl": "",
+  "changelogUrl": "https://github.com/Camillowup/testmodulesvcv/blob/main/genra-hirn/CHANGELOG.md",
+  "modules": [
+    {
+      "slug": "Hirn",
+      "name": "HIRN",
+      "description": "A small AI next to GENRA CHOP: learns from your decisions only (the style you keep, the BPM, the sample folder, LOCK and NEW ALL, LIKE and SKIP) and suggests the next style, tempo and folder. TASTE from habit to surprise. What it learned stays in one small file for every patch.",
+      "tags": [
+        "Utility",
+        "Sequencer"
+      ]
+    }
+  ]
+}
