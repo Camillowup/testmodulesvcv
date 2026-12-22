@@ -101,7 +101,7 @@ struct Erreger : Module, follow::Host {
 	float scope[SCOPE] = {}, shown[SCOPE] = {};
 	int scopeAt = 0, scopeDiv = 0;
 	std::atomic<float> loadShown{0.f};
-	std::atomic<int> lateShown{0};
+	std::atomic<int> lateShown{0}, latency{2};
 
 	Erreger() {
 		config(NUM_ALL_PARAMS, NUM_INPUTS, NUM_OUTPUTS, 0);
@@ -123,7 +123,7 @@ struct Erreger : Module, follow::Host {
 		configParam<CatQuantity>(P_CAT, 0.f, 63.f, 0.f, "Sound category");
 		paramQuantities[P_CAT]->snapEnabled = true;
 		genra_presel::config(this, P_PRESETSEL);
-		configParam(P_LATENCY, 1.f, 12.f, 2.f, "Buffer (more: safer, later)", " blocks of 64 samples");
+		configParam(P_LATENCY, 1.f, 12.f, 1.f, "Buffer beyond the audio device's block (more: safer, later)", " x 64 samples");
 		paramQuantities[P_LATENCY]->snapEnabled = true;
 		for (int i : {P_PAGE, P_CAT, P_LATENCY})
 			paramQuantities[i]->randomizeEnabled = paramQuantities[i]->resetEnabled = false;
@@ -540,7 +540,10 @@ struct Erreger : Module, follow::Host {
 			controls(e);
 			loadShown = api->load(e);
 			lateShown = api->late(e);
-			api->setLatency(e, (int) std::round(params[P_LATENCY].getValue()));
+			// Rack works in bursts of the audio device's block: that much has to be ready, and BUFFER on top
+			int burst = clamp(APP->engine->getBlockFrames(), 0, 8192);
+			latency = (burst + ER_BLOCK - 1) / ER_BLOCK + (int) std::round(params[P_LATENCY].getValue());
+			api->setLatency(e, latency);
 		}
 		const float* in[2] = {inBuf[0], inBuf[1]};
 		float* out[ER_OUTS];
@@ -989,7 +992,7 @@ struct Display : TransparentWidget {
 		}
 		// the state, on every page
 		std::string st = module ? module->statusText() : "OK";
-		float blocks = module ? module->params[P_LATENCY].getValue() + 1.f : 3.f;
+		float blocks = module ? (int) module->latency + 1.f : 5.f;
 		float ms = module && module->eng ? blocks * ER_BLOCK * 1000.f / APP->engine->getSampleRate() : blocks * ER_BLOCK / 48.f;
 		int late = lateNow;
 		std::string rows[4][2] = {{"ROM", st},
@@ -1162,7 +1165,7 @@ struct ErregerWidget : ModuleWidget {
 		    [=](size_t i) { m->ppqn = i == 0 ? 1 : i == 1 ? 2 : i == 3 ? 24 : 4; }));
 		std::vector<std::string> names;
 		for (int i = 1; i <= 12; i++)
-			names.push_back(string::f("%d blocks", i));
+			names.push_back(string::f("%d x 64 samples", i));
 		menu->addChild(createIndexSubmenuItem("Buffer (more if CPU LATE counts up)", names,
 		    [=]() { return (size_t) ((int) std::round(m->params[P_LATENCY].getValue()) - 1); },
 		    [=](size_t i) { m->params[P_LATENCY].setValue((float) i + 1); }));

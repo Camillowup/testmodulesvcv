@@ -33,7 +33,7 @@ using TPreset = virusLib::ROMFile::TPreset;
 
 namespace {
 
-constexpr int QUEUE = 32; // blocks, a power of two
+constexpr int QUEUE = 256; // blocks, a power of two
 constexpr int MAX_MIDI = 128;
 constexpr int BYTES = 1024; // parameter changes on their way
 
@@ -293,7 +293,7 @@ void ER_CALL setByte(void* h, int index, int value) {
 	e->bytesW.store(w + 1, std::memory_order_release);
 }
 
-void ER_CALL setLatency(void* e, int blocks) { static_cast<Engine*>(e)->latency = blocks < 1 ? 1 : (blocks > 16 ? 16 : blocks); }
+void ER_CALL setLatency(void* e, int blocks) { static_cast<Engine*>(e)->latency = blocks < 1 ? 1 : (blocks > 200 ? 200 : blocks); }
 float ER_CALL load(void* e) { return static_cast<Engine*>(e)->loadShare; }
 int ER_CALL late(void* e) { return static_cast<Engine*>(e)->lateCount; }
 

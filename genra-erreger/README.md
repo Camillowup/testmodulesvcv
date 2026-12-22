@@ -20,7 +20,7 @@ emulation of [Gearmulator](https://github.com/dsp56300/gearmulator) (GPL-3.0, Th
 - Three oscillators, mixer, two filters, two envelopes, three LFOs, unison, arpeggiator, six effects. Everything a sound
   has beyond the panel is kept and saved with the patch.
 - **CPU** in the display: how much of one processor core's time the emulation needs. *CPU LATE* counts up: more buffer
-  (right-click › Buffer).
+  (right-click › Buffer). The delay follows the audio device's block size by itself.
 - One sound per module.
 
 ## Together with GENRA
