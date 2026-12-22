@@ -1,0 +1,23 @@
+{
+  "slug": "GenraErreger",
+  "name": "GENRA Erreger",
+  "version": "2.0.0",
+  "license": "GPL-3.0-only",
+  "brand": "Genra",
+  "author": "Bastian Ofner",
+  "authorEmail": "",
+  "authorUrl": "https://github.com/Camillowup",
+  "pluginUrl": "https://github.com/Camillowup/testmodulesvcv/tree/main/genra-erreger",
+  "manualUrl": "https://github.com/Camillowup/testmodulesvcv/blob/main/genra-erreger/README.md",
+  "sourceUrl": "https://github.com/Camillowup/testmodulesvcv/tree/main/genra-erreger",
+  "donateUrl": "",
+  "changelogUrl": "https://github.com/Camillowup/testmodulesvcv/blob/main/genra-erreger/CHANGELOG.md",
+  "modules": [
+    {
+      "slug": "Erreger",
+      "name": "ERREGER",
+      "description": "A virtual analog synth that runs the firmware of the Access Virus TI, which you bring yourself (Gearmulator's emulation; no firmware and no sounds included): three oscillators, two filters, unison, arpeggiator, mod matrix, six effects. Follows GENRA CHOP without cables.",
+      "tags": ["Synth voice", "Polyphonic", "Hardware clone"]
+    }
+  ]
+}

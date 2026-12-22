@@ -1,0 +1,121 @@
+name: Build GENRA Erreger
+
+# GENRA ERREGER: the VA synth that runs the user's own Virus TI firmware, a test plugin of its own in the folder
+# genra-erreger/ (Windows only; builds when something there changes). Two parts: the engine (Gearmulator's emulation, a
+# DLL built with MSVC) and the Rack plugin (MinGW). No firmware and no sounds: the package is checked for them.
+on:
+  push:
+    paths:
+      - "genra-erreger/**"
+      - ".github/workflows/erreger.yml"
+  workflow_dispatch:
+
+env:
+  GEARMULATOR_COMMIT: ad02e303ac2a390243de8136ef15ba2b14eba2b9
+
+jobs:
+  engine:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache the engine
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: engine-out
+          key: erreger-engine-${{ env.GEARMULATOR_COMMIT }}-${{ hashFiles('genra-erreger/engine/**') }}
+
+      - name: Fetch Gearmulator (only what the Virus TI needs)
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          git init -q gearmulator && cd gearmulator
+          git remote add origin https://github.com/dsp56300/gearmulator
+          git fetch -q --depth 1 origin $GEARMULATOR_COMMIT
+          git checkout -q FETCH_HEAD
+          git submodule update -q --init --depth 1 source/cpu/dsp56300
+          git -C source/cpu/dsp56300 submodule update -q --init --depth 1 source/asmjit
+
+      - name: Build the engine
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cmake -S genra-erreger/engine -B build-engine -A x64 -DGEARMULATOR="$(pwd -W)/gearmulator"
+          cmake --build build-engine --config Release --target erreger-engine --parallel 4
+          mkdir -p engine-out
+          cp build-engine/Release/erreger-engine.dll engine-out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erreger-engine
+          path: engine-out/erreger-engine.dll
+          retention-days: 5
+
+  windows:
+    needs: engine
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+        working-directory: genra-erreger
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Rack SDK
+        shell: pwsh
+        working-directory: genra-erreger
+        run: |
+          Invoke-WebRequest -Uri https://vcvrack.com/downloads/Rack-SDK-latest-win-x64.zip -OutFile sdk.zip
+          Expand-Archive sdk.zip -DestinationPath sdk
+
+      - name: Fetch GENRA's shared parts (knobs, Follow GENRA, link hub, look)
+        shell: bash
+        working-directory: genra-erreger
+        run: |
+          git clone -q --depth 1 -b umbau https://github.com/Camillowup/Genra-for-Vcv .genra-repo
+          cp -r .genra-repo/shared/src genra
+          mkdir -p res/dark
+          cp -r .genra-repo/extras/res/knob res/knob
+          cp -r .genra-repo/extras/res/dark/knob res/dark/knob
+          rm -rf .genra-repo
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: erreger-engine
+          path: genra-erreger/res
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          suppress-deprecation-warnings: msystem-mingw64
+          install: >-
+            make zip tar zstd sed
+            mingw-w64-x86_64-gcc
+
+      - name: The engine loads and answers (without a firmware)
+        run: |
+          g++ -O2 -std=c++17 test/load_test.cpp -o load_test.exe -static
+          ./load_test.exe res/erreger-engine.dll
+
+      - name: Build plugin GENRA Erreger
+        run: |
+          VER=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' plugin.json)
+          echo "Version $VER"
+          make RACK_DIR=sdk/Rack-SDK SLUG=GenraErreger VERSION=$VER -j4 dist
+
+      - name: Check the package
+        run: |
+          D=dist/GenraErreger
+          ls -laR $D | head -60
+          for f in plugin.dll res/erreger-engine.dll res/Erreger.svg res/dark/Erreger.svg res/knob/trim.svg res/dark/knob/trim.svg; do test -f $D/$f || { echo "missing $f"; exit 1; }; done
+          # never a firmware, never sounds
+          if find $D -iname "*.bin" -o -iname "*.xpl" -o -iname "*.mid" -o -iname "*.syx" | grep .; then echo "firmware or sounds in the package"; exit 1; fi
+          if objdump -p $D/plugin.dll | grep -iE "libstdc"; then echo "plugin.dll loads libstdc++"; exit 1; fi
+          objdump -p $D/res/erreger-engine.dll | grep "DLL Name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: genra-erreger-windows
+          path: genra-erreger/dist/*.vcvplugin

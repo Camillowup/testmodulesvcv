@@ -1,0 +1,9 @@
+# fetched before each build
+/genra/
+/res/knob/
+/res/dark/knob/
+/res/erreger-engine.*
+/build/
+/dist/
+/plugin.*o
+/plugin.dll
