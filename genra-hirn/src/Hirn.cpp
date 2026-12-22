@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// HIRN (17 Dec 2026): a small AI next to GENRA CHOP that learns from your decisions only (the style you keep, the BPM,
-// the sample folder, LOCK and NEW ALL, LIKE and SKIP) and suggests the next one. No sound analysis, no MIDI files fed
-// in beforehand. What it learned is a small file in Rack's user folder (GenraHirn/brain.json), the same for every
-// patch; FORGET (hold) clears it. Draft 1 (Project-2501 entwuerfe/hirn/hirn_entwurf1.png), 14 HP, light and dark.
-// A test plugin of its own (GENRA Test): it reaches GENRA CHOP from outside - its parameters (BPM, the ERA and STYLE
-// fields for MIDI-MAP, NEW ALL, LOCK) and its saved state (style, sample). The sample folder is learned and shown;
-// loading one from here is not possible from outside GENRA CHOP.
+// HIRN (17 Dec 2026, draft 3: 22 Dec 2026): a small AI next to GENRA CHOP that learns from your decisions only and
+// suggests the next step. No sound analysis, no MIDI files fed in beforehand. It learns from the modules in the patch:
+//   GENRA CHOP  style, BPM, sample folder, LOCK / NEW ALL; the patterns kept (LOCK, LIKE)
+//   KISTE       the songs kept (KEEP, on a PAD, playing on), their genre, their tempo against the project's
+//   SCHLAG      the samples kept on each track, RND ALL kept or undone
+//   BREAK       the loops kept and their tempo against the project's
+// What it learned is in Rack's user folder (Brain.hpp), the same for every patch; FORGET (hold) clears it. Panel:
+// Project-2501 entwuerfe/hirn/hirn_entwurf3.png, 14 HP, light and dark.
+// A plugin of its own: it reads the modules' saved state once a second (dataToJson; the key "hirn" says that a module
+// understands HIRN, GENRA CHOP 2.42.0 on) and asks them through dataFromJson({"hirnDo": …}); GENRA CHOP's style, BPM and
+// NEW ALL go through its parameters as with MIDI-MAP.
 #include <rack.hpp>
-#include "Styles.hpp"
-#include <algorithm>
-#include <atomic>
-#include <cmath>
-#include <map>
-#include <string>
-#include <vector>
+#include <osdialog.h>
+#include "Brain.hpp"
+#include "Crate.hpp"
 
 using namespace rack;
 
 Plugin* pluginInstance;
+
+#include <set>
 
 namespace hirn {
 
@@ -36,107 +38,17 @@ static void inEra(int s, int& idx, int& n) {
 		}
 }
 
-// ---------------------------------------------------------------- what HIRN knows
-struct Brain {
-	int moves = 0;
-	float styleW[NUM_STYLES] = {};
-	float bpmSum[NUM_STYLES] = {}, bpmN[NUM_STYLES] = {};
-	double allSum = 0, allSq = 0, allN = 0; // every BPM kept
-	std::map<std::string, float> folders;
-	bool dirty = false;
-
-	static std::string path() { return asset::user("GenraHirn/brain.json"); }
-	void clear() { *this = Brain(), dirty = true; }
-	void save() {
-		json_t* r = json_object();
-		json_object_set_new(r, "version", json_integer(1)); // later formats read this one and carry it over
-		json_object_set_new(r, "moves", json_integer(moves));
-		json_t* st = json_object();
-		for (int i = 0; i < NUM_STYLES; i++)
-			if (styleW[i] != 0.f || bpmN[i] > 0.f) {
-				json_t* o = json_object();
-				json_object_set_new(o, "w", json_real(styleW[i]));
-				json_object_set_new(o, "bpmSum", json_real(bpmSum[i]));
-				json_object_set_new(o, "bpmN", json_real(bpmN[i]));
-				json_object_set_new(st, STYLES[i].name, o); // by name: style numbers may move one day
-			}
-		json_object_set_new(r, "styles", st);
-		json_object_set_new(r, "allSum", json_real(allSum));
-		json_object_set_new(r, "allSq", json_real(allSq));
-		json_object_set_new(r, "allN", json_real(allN));
-		json_t* fo = json_object();
-		for (auto& f : folders)
-			json_object_set_new(fo, f.first.c_str(), json_real(f.second));
-		json_object_set_new(r, "folders", fo);
-		system::createDirectories(system::getDirectory(path()));
-		json_dump_file(r, path().c_str(), JSON_INDENT(1));
-		json_decref(r);
-		dirty = false;
-	}
-	void load() {
-		json_error_t err;
-		json_t* r = json_load_file(path().c_str(), 0, &err);
-		if (!r)
-			return;
-		moves = (int) json_integer_value(json_object_get(r, "moves"));
-		if (json_t* st = json_object_get(r, "styles")) {
-			const char* k;
-			json_t* o;
-			json_object_foreach(st, k, o) {
-				for (int i = 0; i < NUM_STYLES; i++)
-					if (std::string(STYLES[i].name) == k) {
-						styleW[i] = (float) json_number_value(json_object_get(o, "w"));
-						bpmSum[i] = (float) json_number_value(json_object_get(o, "bpmSum"));
-						bpmN[i] = (float) json_number_value(json_object_get(o, "bpmN"));
-					}
-			}
-		}
-		allSum = json_number_value(json_object_get(r, "allSum"));
-		allSq = json_number_value(json_object_get(r, "allSq"));
-		allN = json_number_value(json_object_get(r, "allN"));
-		if (json_t* fo = json_object_get(r, "folders")) {
-			const char* k;
-			json_t* v;
-			json_object_foreach(fo, k, v) folders[k] = (float) json_number_value(v);
-		}
-		json_decref(r);
-	}
-	/** Something kept: the style, its tempo, the folder (weight w). */
-	void learn(int style, float bpm, const std::string& folder, float w) {
-		if (style < 0 || style >= NUM_STYLES)
-			return;
-		styleW[style] += w;
-		if (bpm > 20.f) {
-			bpmSum[style] += bpm * w, bpmN[style] += w;
-			allSum += bpm * w, allSq += bpm * bpm * w, allN += w;
-		}
-		if (!folder.empty())
-			folders[folder] += w;
-		moves++;
-		dirty = true;
-	}
-	void judge(int style, const std::string& folder, float w) { // LIKE (+), SKIP / NEW ALL (-)
-		if (style >= 0 && style < NUM_STYLES)
-			styleW[style] = std::max(-2.f, styleW[style] + w);
-		if (!folder.empty())
-			folders[folder] = std::max(-2.f, folders[folder] + w * 0.6f);
-		moves++;
-		dirty = true;
-	}
-	float bpmOf(int s) const { return bpmN[s] > 0.5f ? bpmSum[s] / bpmN[s] : STYLES[s].bpm; }
-};
-
 struct Pick {
 	int style = -1;
 	float bpm = 0.f;
-	std::string folder;
 };
 
 // ---------------------------------------------------------------- the module
 struct Hirn : Module {
 	enum ParamId {
 		LEARN_PARAM, LIKE_PARAM, SKIP_PARAM, FORGET_PARAM, TASTE_PARAM,
-		WSTYLE_PARAM, WBPM_PARAM, WFOLDER_PARAM, WPATT_PARAM, UNDO_PARAM, SUGG_PARAM,
+		WSTYLE_PARAM, WBPM_PARAM, WFOLDER_PARAM, WPATT_PARAM, UNDO_PARAM, SUGG_PARAM, // (WBPM, WFOLDER: 2.0.0's, not used)
+		WLOOP_PARAM, WKIT_PARAM, WBREAK_PARAM, // 2.1.0
 		PARAMS_LEN
 	};
 	enum InputId { LEARN_INPUT, LIKE_INPUT, SKIP_INPUT, SUGG_INPUT, TASTE_INPUT, INPUTS_LEN };
@@ -149,17 +61,20 @@ struct Hirn : Module {
 
 	Hirn() {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
-		configSwitch(LEARN_PARAM, 0.f, 1.f, 1.f, "LEARN: HIRN watches your decisions in GENRA CHOP", {"Off", "On"});
+		configSwitch(LEARN_PARAM, 0.f, 1.f, 1.f, "LEARN: HIRN watches your decisions (GENRA CHOP, KISTE, SCHLAG, BREAK)", {"Off", "On"});
 		configButton(LIKE_PARAM, "LIKE: this one is good");
 		configButton(SKIP_PARAM, "SKIP: not this - and the next suggestion");
 		configButton(FORGET_PARAM, "FORGET (hold 2 s): everything learned goes");
 		configParam(TASTE_PARAM, 0.f, 1.f, 0.35f, "TASTE (left: as you mostly do it, right: more surprise)", " %", 0.f, 100.f);
-		configSwitch(WSTYLE_PARAM, 0.f, 1.f, 1.f, "Suggest the STYLE", {"Off", "On"});
-		configSwitch(WBPM_PARAM, 0.f, 1.f, 1.f, "Suggest the BPM", {"Off", "On"});
-		configSwitch(WFOLDER_PARAM, 0.f, 1.f, 1.f, "Suggest a sample FOLDER (shown; load it in GENRA CHOP)", {"Off", "On"});
-		configSwitch(WPATT_PARAM, 0.f, 1.f, 0.f, "PATT: a new pattern with it (NEW ALL)", {"Off", "On"});
+		configSwitch(WSTYLE_PARAM, 0.f, 1.f, 1.f, "STYLE: SUGGEST changes the style, with the tempo you like in it", {"Off", "On"});
+		configParam(WBPM_PARAM, 0.f, 1.f, 1.f, "(not used)");
+		configParam(WFOLDER_PARAM, 0.f, 1.f, 1.f, "(not used)");
+		configSwitch(WPATT_PARAM, 0.f, 1.f, 0.f, "PATT: SUGGEST makes a new pattern (NEW ALL), also with drums, basslines and melodies you kept", {"Off", "On"});
+		configSwitch(WLOOP_PARAM, 0.f, 1.f, 1.f, "LOOP: SUGGEST lets KISTE fetch a loop that fits (its kind as chosen in KISTE)", {"Off", "On"});
+		configSwitch(WKIT_PARAM, 0.f, 1.f, 1.f, "KIT: SUGGEST puts samples into SCHLAG (from the whole folder of each kind)", {"Off", "On"});
+		configSwitch(WBREAK_PARAM, 0.f, 1.f, 0.f, "BREAK: SUGGEST loads a loop that fits into BREAK (from Drum Loops and Breaks)", {"Off", "On"});
 		configButton(UNDO_PARAM, "UNDO: back to before the suggestion");
-		configButton(SUGG_PARAM, "SUGGEST: GENRA CHOP takes the next suggestion");
+		configButton(SUGG_PARAM, "SUGGEST: the next suggestion, for what is lit");
 		configInput(LEARN_INPUT, "LEARN on / off (trigger)");
 		configInput(LIKE_INPUT, "LIKE (trigger)");
 		configInput(SKIP_INPUT, "SKIP (trigger)");
@@ -224,6 +139,27 @@ static void text(NVGcontext* vg, float xmm, float ymm, const std::string& s, flo
 	nvgTextAlign(vg, align | NVG_ALIGN_BASELINE);
 	nvgFillColor(vg, c);
 	nvgText(vg, mm2px(xmm), mm2px(ymm), s.c_str(), nullptr);
+}
+/** The text cut (…) to a width in mm. */
+static std::string fit(NVGcontext* vg, std::string s, float sizeMm, float widthMm, float spMm = 0.1f) {
+	auto f = font();
+	if (!f || f->handle < 0)
+		return s;
+	nvgFontFaceId(vg, f->handle);
+	nvgFontSize(vg, mm2px(sizeMm) * 1.36f);
+	nvgTextLetterSpacing(vg, mm2px(spMm));
+	nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
+	auto wide = [&](const std::string& t) { return nvgTextBounds(vg, 0, 0, t.c_str(), nullptr, nullptr) > mm2px(widthMm); };
+	if (!wide(s))
+		return s;
+	while (!s.empty() && wide(s + "…")) {
+		do
+			s.pop_back();
+		while (!s.empty() && ((unsigned char) s.back() & 0xc0) == 0x80); // (whole UTF-8 letters)
+		if (!s.empty() && ((unsigned char) s.back() & 0xc0) == 0xc0)
+			s.pop_back();
+	}
+	return s + "…";
 }
 static void rect(NVGcontext* vg, float x, float y, float w, float h, NVGcolor c, float r = 0.f) {
 	nvgBeginPath(vg);
@@ -294,35 +230,115 @@ struct Face : widget::TransparentWidget {
 	void draw(const DrawArgs& args) override;
 };
 
+/** Another module HIRN works with: found by its slug, its saved state read once a second. */
+struct Peer {
+	const char* slug;
+	int64_t id = -1;
+	json_t* j = nullptr; // its state as last read
+	bool knows = false;  // it understands "hirnDo"
+	Peer(const char* s) : slug(s) {}
+	~Peer() { drop(); }
+	void drop() {
+		if (j)
+			json_decref(j);
+		j = nullptr, knows = false;
+	}
+	Module* get() {
+		Module* m = id >= 0 ? APP->engine->getModule(id) : nullptr;
+		if (!m && id >= 0)
+			id = -1, drop();
+		return m;
+	}
+	void find() {
+		if (get())
+			return;
+		for (int64_t i : APP->engine->getModuleIds()) {
+			Module* x = APP->engine->getModule(i);
+			if (x && x->model && x->model->slug == slug && x->model->plugin && x->model->plugin->slug.compare(0, 5, "Genra") == 0) {
+				id = i;
+				return;
+			}
+		}
+	}
+	bool read() {
+		Module* m = get();
+		drop();
+		if (!m)
+			return false;
+		j = m->dataToJson();
+		knows = j && json_object_get(j, "hirn");
+		return j;
+	}
+	float info(const char* k) { return j ? numb(json_object_get(j, "hirn"), k) : 0.f; }
+	/** Asks the module for something (takes the reference). */
+	void ask(json_t* what) {
+		Module* m = get();
+		if (m && knows) {
+			json_t* r = json_object();
+			json_object_set(r, "hirnDo", what);
+			m->dataFromJson(r);
+			json_decref(r);
+		}
+		json_decref(what);
+	}
+};
+
 struct HirnWidget : ModuleWidget {
 	Hirn* hm = nullptr;
 	Brain brain;
+	Crate crate;
 	Pick next;               // what SUGGEST gives (shown as NEXT)
 	bool nextValid = false;
+	Peer pChop{"GenraChop"}, pKiste{"Kiste"}, pSchlag{"Schlag"}, pBreak{"GenraChopBreak"};
 	// GENRA CHOP
-	int64_t chopId = -1;
 	int curStyle = -1;
 	float curBpm = 0.f;
 	std::string curFolder;
-	double stateSince = 0, lastPoll = -10, lastFind = -10, lastSave = 0, lastHabit = 0;
+	double stateSince = 0, lastPoll = -10, lastSave = 0, lastHabit = 0;
 	int stStyle = -1;
 	float stBpm = 0.f;
 	std::string stFolder;
+	int locks = -1; // the tracks locked (-1: not read yet)
 	bool prevLock = false, prevNew = false, prevLike = false, prevSkip = false, prevSugg = false, prevUndo = false;
+	// KISTE, SCHLAG, BREAK: what plays there and for how long (only while the music runs)
+	struct Watch {
+		std::string file;
+		int style = -1;     // GENRA CHOP's style meanwhile
+		bool moved = false; // the style changed under it: leaving soon says nothing against it
+		double t = 0, tick = 0;
+	};
+	Watch wKiste, wBreak, wTrack[8];
+	int stKept = -1, stRolls = -1, stUndos = 0;
+	std::set<std::string> padSongs;
+	bool padsRead = false;
+	double rollAt = -1;
+	std::vector<std::pair<int, std::string>> rolled; // RND ALL's samples: track, file
 	double forgetFrom = -1;
 	std::string note;
 	double noteAt = -10;
-	// a suggestion in steps (GENRA CHOP's fields take a moment): ERA, then STYLE, then BPM, then NEW ALL
+	// a suggestion in steps (GENRA CHOP's fields take a moment): ERA, STYLE, BPM, NEW ALL, the patterns, the others
 	struct Job {
 		int step = -1;
 		double at = 0;
 		Pick p;
+		bool sty = false, patt = false, loop = false, kit = false, brk = false, undo = false;
 	} job;
 	struct Undo {
-		bool ok = false;
+		bool ok = false, loop = false;
 		int style = -1;
 		float bpm = 0;
+		json_t *chop = nullptr, *schlag = nullptr, *brk = nullptr; // the modules' states before
+		void clear() {
+			for (json_t** x : {&chop, &schlag, &brk}) {
+				if (*x)
+					json_decref(*x);
+				*x = nullptr;
+			}
+			ok = loop = false;
+		}
+		~Undo() { clear(); }
 	} undo;
+	bool wantSchlagUndo = false, wantBreakUndo = false;
 	double releaseNewAt = -1;
 
 	HirnWidget(Hirn* module) {
@@ -346,64 +362,280 @@ struct HirnWidget : ModuleWidget {
 		btn(xs[1], 58.6f, 14.f, 6.6f, Hirn::LIKE_PARAM, "LIKE", false);
 		btn(xs[2], 58.6f, 14.f, 6.6f, Hirn::SKIP_PARAM, "SKIP", false);
 		btn(xs[3], 58.6f, 14.f, 6.6f, Hirn::FORGET_PARAM, "FORGET", false);
-		addParam(createParamCentered<RoundHugeBlackKnob>(mm2px(Vec(17.f, 83.f)), module, Hirn::TASTE_PARAM));
-		float gx = 38.f;
-		const int W[4] = {Hirn::WSTYLE_PARAM, Hirn::WBPM_PARAM, Hirn::WFOLDER_PARAM, Hirn::WPATT_PARAM};
-		const char* WN[4] = {"STYLE", "BPM", "FOLDER", "PATT"};
-		for (int i = 0; i < 4; i++)
-			btn(gx + 7.f + (i % 2) * 14.6f, 79.f + (i / 2) * 7.6f, 13.6f, 6.2f, W[i], WN[i], true);
-		btn(gx + 7.f, 95.4f, 13.6f, 6.2f, Hirn::UNDO_PARAM, "UNDO", false);
-		btn(gx + 21.6f, 95.4f, 13.6f, 6.2f, Hirn::SUGG_PARAM, "SUGGEST", false, true);
+		addParam(createParamCentered<RoundLargeBlackKnob>(mm2px(Vec(17.f, 83.f)), module, Hirn::TASTE_PARAM));
+		// draft 3: STYLE PATT / LOOP KIT / BREAK UNDO / (free) SUGGEST
+		struct B {
+			int i, id;
+			const char* l;
+			bool latch;
+		};
+		for (const B& b : {B{0, Hirn::WSTYLE_PARAM, "STYLE", true}, B{1, Hirn::WPATT_PARAM, "PATT", true}, B{2, Hirn::WLOOP_PARAM, "LOOP", true},
+		                   B{3, Hirn::WKIT_PARAM, "KIT", true}, B{4, Hirn::WBREAK_PARAM, "BREAK", true}, B{5, Hirn::UNDO_PARAM, "UNDO", false},
+		                   B{7, Hirn::SUGG_PARAM, "SUGGEST", false}})
+			btn(45.f + (b.i % 2) * 14.6f, 77.8f + (b.i / 2) * 6.5f, 13.6f, 5.6f, b.id, b.l, b.latch, b.i == 7);
 		float J = (PW - 8) / 5;
 		const int IN[5] = {Hirn::LEARN_INPUT, Hirn::LIKE_INPUT, Hirn::SKIP_INPUT, Hirn::SUGG_INPUT, Hirn::TASTE_INPUT};
 		for (int i = 0; i < 5; i++)
-			addInput(createInputCentered<PJ301MPort>(mm2px(Vec(4 + J * (i + 0.5f), 108.f)), module, IN[i]));
+			addInput(createInputCentered<PJ301MPort>(mm2px(Vec(4 + J * (i + 0.5f), 107.f)), module, IN[i]));
 		if (module) {
 			brain.load();
+			crate.start();
 			lastSave = system::getTime();
 		}
 	}
 	~HirnWidget() {
-		if (hm && brain.dirty)
+		if (hm && (brain.dirty || brain.pattDirty))
 			brain.save();
+		for (json_t* o : pattAsk)
+			if (o)
+				json_decref(o);
 	}
 
-	// ---- GENRA CHOP
-	Module* chop() {
-		Module* m = chopId >= 0 ? APP->engine->getModule(chopId) : nullptr;
-		if (m)
-			return m;
-		chopId = -1;
-		double now = system::getTime();
-		if (now - lastFind < 1.0)
-			return nullptr;
-		lastFind = now;
-		for (int64_t id : APP->engine->getModuleIds()) {
-			Module* x = APP->engine->getModule(id);
-			if (x && x->model && x->model->plugin && x->model->plugin->slug == "GenraChop" && x->model->slug == "GenraChop") {
-				chopId = id;
-				return x;
-			}
-		}
-		return nullptr;
-	}
+	bool on(int id) { return hm->params[id].getValue() > 0.5f; }
 	/** GENRA CHOP's style and sample (its saved state), its BPM. */
-	bool read(Module* c) {
-		json_t* j = c->dataToJson();
-		if (!j)
+	bool readChop() {
+		if (!pChop.read()) {
+			curStyle = -1;
 			return false;
-		curStyle = (int) json_integer_value(json_object_get(j, "style"));
-		const char* s = json_string_value(json_object_get(j, "sample"));
-		std::string path = s ? s : "";
+		}
+		Module* c = pChop.get();
+		curStyle = clamp((int) json_integer_value(json_object_get(pChop.j, "style")), 0, NUM_STYLES - 1);
+		std::string path = str(pChop.j, "sample");
 		curFolder = path.empty() ? "" : system::getFilename(system::getDirectory(path));
-		json_decref(j);
 		curBpm = c->params.size() > (size_t) C_BPM ? c->params[C_BPM].getValue() : 0.f;
 		return true;
 	}
 	void say(const std::string& s) { note = s, noteAt = system::getTime(); }
+	/** The tempo loops have to fit: GENRA CHOP's, else what is mostly used. */
+	float projBpm() { return pChop.get() && curBpm > 20.f ? curBpm : brain.allN > 0.5 ? (float) (brain.allSum / brain.allN) : 90.f; }
+
+	// ---- learning from GENRA CHOP's patterns
+	/** The pattern's drums, or its bass, melody, pads and chords, as one text ("": nothing in it). */
+	std::string pattText(bool drums) {
+		json_t* j = pChop.j;
+		if (!j)
+			return "";
+		json_t* r = json_object();
+		size_t n = 0;
+		for (const char* k : drums ? std::vector<const char*>{"drums"} : std::vector<const char*>{"bass", "mel", "padEvents", "bars"})
+			if (json_t* a = json_object_get(j, k)) {
+				json_object_set(r, k, a);
+				if (std::strcmp(k, "bars") && std::strcmp(k, "padEvents"))
+					n += json_array_size(a);
+			}
+		for (const char* k : {"trackSettings", "voiceSettings", "chordFollow"})
+			if (json_t* a = json_object_get(j, k))
+				json_object_set(r, k, a);
+		std::string s;
+		if (n)
+			if (char* t = json_dumps(r, JSON_COMPACT | JSON_REAL_PRECISION(5))) {
+				s = t;
+				std::free(t);
+			}
+		json_decref(r);
+		return s;
+	}
+	void keepPatt(bool drums, float w) {
+		if (pChop.j)
+			brain.learnPatt(curStyle, pattText(drums), (int) numb(pChop.j, "keyRoot"), json_is_true(json_object_get(pChop.j, "keyMinor")), drums, w);
+	}
+	std::string pattBefore[2]; // drums, harmony: before the suggestion
+	/** A pattern kept in this style (as a new reference), in the key playing now; nullptr: none. */
+	json_t* recall(int style, bool drums, int root, bool minor) {
+		std::vector<const Brain::Patt*> v;
+		std::vector<float> w;
+		const std::string& now = pattBefore[drums ? 0 : 1]; // (not the one that played: SUGGEST would change nothing)
+		for (const Brain::Patt& p : brain.patts)
+			if (p.drums == drums && p.style == styleKey(style) && p.w > 0.f && (drums || p.minor == minor) && p.js != now)
+				v.push_back(&p), w.push_back(p.w);
+		int i = pickBy(w, 0.6f + 2.f * hm->taste());
+		if (i < 0)
+			return nullptr;
+		json_error_t err;
+		json_t* r = json_loads(v[i]->js.c_str(), 0, &err);
+		if (!r || drums)
+			return r;
+		int d = ((root - v[i]->root) % 12 + 12) % 12;
+		if (d > 6)
+			d -= 12;
+		size_t n;
+		json_t* e;
+		auto move = [&](json_t* a, size_t k) {
+			int x = (int) json_number_value(json_array_get(a, k));
+			if (x >= 0)
+				json_array_set_new(a, k, json_integer(clamp(x + d, 0, 127)));
+		};
+		for (const char* k : {"bass", "mel"})
+			json_array_foreach(json_object_get(r, k), n, e) move(e, 1);
+		json_array_foreach(json_object_get(r, "padEvents"), n, e) {
+			for (size_t k = 1; k <= 4; k++)
+				move(e, k);
+		}
+		json_array_foreach(json_object_get(r, "bars"), n, e) {
+			int x = (int) json_number_value(json_array_get(e, 0));
+			if (x >= 0)
+				json_array_set_new(e, 0, json_integer((x + d + 12) % 12));
+		}
+		return r;
+	}
+
+	// ---- learning from KISTE, SCHLAG and BREAK, once a second
+	/** The time `file` has played; true: it was there for 8 s or more and is gone now, or it stays (a vote each 90 s). */
+	template <typename F>
+	void watch(Watch& w, const std::string& file, bool run, float dt, F vote) {
+		if (file != w.file || curStyle != w.style) {
+			if (!w.file.empty() && (w.t >= 8.0 || (w.t > 0.5 && file != w.file && !w.moved)))
+				vote(w.style, w.file, w.t >= 8.0 ? 1.f + (float) std::min(2.0, w.t / 120.0) : 0.f);
+			w.moved = file == w.file;
+			w.file = file, w.style = curStyle, w.t = w.tick = 0;
+			return;
+		}
+		if (!run || file.empty())
+			return;
+		w.t += dt, w.tick += dt;
+		if (w.tick >= 90.0) {
+			w.tick = 0;
+			vote(curStyle, file, 0.5f);
+		}
+	}
+	/** A loop's tempo: as its name (or its folder's) says, else as the module found it (it may read 170 as 85). */
+	static float loopBpm(const std::string& file, float found) {
+		bool sure = false;
+		float b = nameBpm(system::getStem(file), sure);
+		if (!sure)
+			b = nameBpm(system::getFilename(system::getDirectory(file)), sure);
+		return sure ? b : found;
+	}
+	Brain::Loop loopNow() {
+		Brain::Loop l;
+		if (!pKiste.j)
+			return l;
+		l.file = slashes(str(pKiste.j, "file")), l.title = str(pKiste.j, "title"), l.genre = str(pKiste.j, "genre");
+		l.local = str(pKiste.j, "source") != "ARCHIVE";
+		l.bpm = loopBpm(l.file, pKiste.info("bpm")), l.bars = (int) pKiste.info("bars"), l.find = (int) pKiste.info("find");
+		return l;
+	}
+	Brain::Loop kLast; // KISTE's loop as it was a second ago (its file is gone when the vote comes)
+	std::string trackFile(int t) {
+		json_t* o = json_array_get(json_object_get(pSchlag.j, "tracks"), t);
+		std::string b = str(o, "base"), f = slashes(str(o, "folderAbs"));
+		return b.empty() || f.empty() ? "" : f + "/" + b;
+	}
+	void pollOthers(bool learn, float dt) {
+		bool chopRuns = !pChop.j || json_is_true(json_object_get(pChop.j, "running"));
+		for (Peer* p : {&pKiste, &pSchlag, &pBreak}) {
+			p->find();
+			p->read();
+		}
+		if (pChop.j)
+			crate.addRoot(str(json_object_get(pChop.j, "hirn"), "root"));
+		if (pKiste.knows) {
+			Brain::Loop l = loopNow();
+			float proj = l.proj = projBpm();
+			watch(wKiste, l.file, learn && pKiste.info("run") > 0.5f, dt, [&](int st, const std::string& f, float w) {
+				Brain::Loop x = f == l.file ? l : kLast;
+				x.file = f;
+				if (w > 0.f)
+					brain.learnRatio(st, x.bpm, x.proj > 0.f ? x.proj : proj, w);
+				if (learn)
+					brain.learnLoop(st, x, w > 0.f ? w : -0.3f); // on after a moment: not quite
+			});
+			int kept = (int) pKiste.info("kept");
+			if (learn && stKept >= 0 && kept > stKept)
+				brain.learnLoop(curStyle, l, 3.f);
+			stKept = kept;
+			std::set<std::string> songs;
+			size_t i;
+			json_t* o;
+			json_array_foreach(json_object_get(pKiste.j, "pads"), i, o) {
+				std::string s = slashes(str(o, "song"));
+				if (!s.empty())
+					songs.insert(s);
+				if (learn && padsRead && !s.empty() && !padSongs.count(s)) { // a loop put on a PAD
+					Brain::Loop x = l;
+					if (x.file != s)
+						x = Brain::Loop(), x.file = s, x.local = true;
+					x.bpm = numb(o, "bpm", x.bpm), x.bars = (int) numb(o, "bars", x.bars);
+					brain.learnLoop(curStyle, x, 2.f);
+					brain.learnRatio(curStyle, x.bpm, proj, 1.f);
+				}
+			}
+			padSongs = songs, padsRead = true;
+			kLast = l;
+		}
+		if (pSchlag.knows) {
+			crate.addRoot(str(json_object_get(pSchlag.j, "hirn"), "root"));
+			for (int t = 0; t < 8; t++) {
+				crate.setHint(t, str(json_array_get(json_object_get(pSchlag.j, "tracks"), t), "folderAbs"));
+				watch(wTrack[t], trackFile(t), learn && chopRuns, dt, [&](int st, const std::string& f, float w) {
+					if (learn && w > 0.f)
+						brain.learnSample(st, t, f, w);
+				});
+			}
+			// RND ALL kept for 15 s: good; UNDO after it: not quite
+			int rolls = (int) pSchlag.info("rolls"), undos = (int) pSchlag.info("undos");
+			double now = system::getTime();
+			auto voteRoll = [&](float w) {
+				if (learn)
+					for (auto& x : rolled)
+						brain.learnSample(curStyle, x.first, x.second, w);
+				rolled.clear(), rollAt = -1;
+			};
+			if (stRolls >= 0 && undos > stUndos && rollAt >= 0)
+				voteRoll(-0.4f);
+			if (stRolls >= 0 && rolls > stRolls) {
+				if (rollAt >= 0)
+					voteRoll(-0.15f); // rolled on
+				for (int t = 0; t < 8; t++) {
+					json_t* o = json_array_get(json_object_get(pSchlag.j, "tracks"), t);
+					std::string dir = slashes(str(o, "folderAbs"));
+					size_t i;
+					json_t* n;
+					json_array_foreach(json_object_get(o, "names"), i, n) {
+						if (i < 12 && json_is_string(n))
+							rolled.push_back({t, dir + "/" + json_string_value(n)});
+					}
+				}
+				rollAt = now;
+			} else if (rollAt >= 0 && now - rollAt > 15.0)
+				voteRoll(0.4f);
+			stRolls = rolls, stUndos = undos;
+		}
+		if (pBreak.knows) {
+			std::string f = slashes(str(pBreak.j, "path"));
+			crate.addRoot(str(json_object_get(pBreak.j, "hirn"), "root"));
+			for (int k : {K_DLOOPS, K_BREAKS})
+				crate.setHint(k, f.empty() ? "" : system::getDirectory(f));
+			float b = loopBpm(f, pBreak.info("bpm"));
+			watch(wBreak, f, learn && chopRuns, dt, [&](int st, const std::string& x, float w) {
+				if (!learn || w <= 0.f)
+					return;
+				brain.learnBreak(st, x, w);
+				brain.learnRatio(st, x == f ? b : bLast, x == f ? projBpm() : bProj, w);
+			});
+			bLast = b, bProj = projBpm();
+		}
+	}
+	float bLast = 0.f, bProj = 0.f; // BREAK's loop's tempo and the project's a second ago
+	/** LIKE / SKIP for what plays in the other modules (SKIP: only what SUGGEST may change). */
+	void judgeOthers(bool like) {
+		Brain::Loop l = loopNow();
+		if (pKiste.knows && (like || on(Hirn::WLOOP_PARAM))) {
+			brain.learnLoop(curStyle, l, like ? 2.f : -1.f);
+			if (like)
+				brain.learnRatio(curStyle, l.bpm, projBpm(), 1.f);
+		}
+		if (pSchlag.knows && (like || on(Hirn::WKIT_PARAM)))
+			for (int t = 0; t < 8; t++)
+				brain.learnSample(curStyle, t, trackFile(t), like ? 1.5f : -0.6f);
+		if (pBreak.knows && (like || on(Hirn::WBREAK_PARAM)))
+			brain.learnBreak(curStyle, str(pBreak.j, "path"), like ? 2.f : -1.f);
+		if (like)
+			keepPatt(true, 2.f), keepPatt(false, 2.f);
+	}
 
 	// ---- the suggestion
-	Pick think(bool forReal) {
+	Pick think() {
 		float t = hm->taste();
 		float T = 0.35f + 2.2f * t; // TASTE: the temperature
 		Pick p;
@@ -426,25 +658,6 @@ struct HirnWidget : ModuleWidget {
 			}
 		}
 		p.bpm = std::round(brain.bpmOf(p.style) + random::normal() * (1.5f + 8.f * t));
-		// the folder: those liked, by weight (TASTE: more often one seldom used)
-		float fs = 0.f;
-		std::vector<std::pair<std::string, float>> f;
-		for (auto& x : brain.folders)
-			if (x.second > 0.f) {
-				f.push_back({x.first, std::pow(x.second + 0.1f, 1.f / T)});
-				fs += f.back().second;
-			}
-		if (fs > 0.f) {
-			float q = random::uniform() * fs;
-			for (auto& x : f) {
-				q -= x.second;
-				if (q <= 0.f) {
-					p.folder = x.first;
-					break;
-				}
-			}
-		}
-		(void) forReal;
 		return p;
 	}
 	void param(Module* c, int id, float v) {
@@ -458,13 +671,190 @@ struct HirnWidget : ModuleWidget {
 		return clamp(v + (odd ? 0.0004f : -0.0004f), 0.f, 1.f);
 	}
 	void apply(const Pick& p) {
-		Module* c = chop();
-		if (!c)
+		undo.clear();
+		job = Job();
+		bool c = pChop.get() && pChop.j;
+		job.sty = c && on(Hirn::WSTYLE_PARAM) && p.style >= 0;
+		job.patt = c && on(Hirn::WPATT_PARAM);
+		job.loop = on(Hirn::WLOOP_PARAM) && pKiste.get();
+		job.kit = on(Hirn::WKIT_PARAM) && pSchlag.get();
+		job.brk = on(Hirn::WBREAK_PARAM) && pBreak.get();
+		if (!job.sty && !job.patt && !job.loop && !job.kit && !job.brk) {
+			say(c || pKiste.get() || pSchlag.get() || pBreak.get() ? "NOTHING TO SUGGEST - LIGHT ONE" : "NO GENRA CHOP IN THE RACK");
 			return;
+		}
+		if ((job.loop && !pKiste.knows) || (job.kit && !pSchlag.knows) || (job.brk && !pBreak.knows))
+			say("LOOP KIT BREAK: GENRA CHOP 2.42 NEEDED");
+		// UNDO goes back for all of it: the states before
+		pChop.read(), pSchlag.read(), pBreak.read();
 		undo.ok = true, undo.style = curStyle, undo.bpm = curBpm;
+		if (job.sty || job.patt)
+			undo.chop = json_incref(pChop.j);
+		pattBefore[0] = pattText(true), pattBefore[1] = pattText(false);
+		if (job.kit && pSchlag.knows)
+			undo.schlag = json_incref(pSchlag.j);
+		if (job.brk && pBreak.knows)
+			undo.brk = json_incref(pBreak.j);
+		undo.loop = job.loop && pKiste.knows && !str(pKiste.j, "file").empty();
 		job.p = p;
 		job.step = 0;
 		job.at = system::getTime();
+	}
+	/** A song of a folder, any level down (a random way down). */
+	static std::string anySong(std::string dir) {
+		for (int lev = 0; lev < 6; lev++) {
+			std::vector<std::string> es, songs, subs;
+			try {
+				es = system::getEntries(dir);
+			}
+			catch (std::exception&) {
+				return "";
+			}
+			for (const std::string& e : es) {
+				std::string x = string::lowercase(system::getExtension(e));
+				if (x == ".wav" || x == ".mp3" || x == ".flac" || x == ".ogg")
+					songs.push_back(e);
+				else if (x.empty() || x.size() > 5)
+					subs.push_back(e);
+			}
+			if (!songs.empty() && (subs.empty() || random::uniform() < 0.5f))
+				return slashes(songs[random::u32() % songs.size()]);
+			if (subs.empty())
+				return "";
+			dir = subs[random::u32() % subs.size()];
+			if (!Crate::isDir(dir))
+				return "";
+		}
+		return "";
+	}
+	void askKiste() {
+		Module* k = pKiste.get();
+		if (!k || !pKiste.knows)
+			return;
+		float t = hm->taste(), bpm = projBpm();
+		bool habit = random::uniform() < 0.05f + 0.85f * (1.f - t);
+		std::array<float, 3> ra = brain.ratioOf(curStyle, {{0.f, 1.f, 0.f}});
+		json_t* o = json_object();
+		json_object_set_new(o, "bpm", json_real(bpm));
+		json_t* rs = json_array();
+		static const float R[3] = {0.5f, 1.f, 2.f};
+		// half and double time as he does it: once in a style is an accident, more is a habit
+		int first = 1;
+		for (int i : {0, 2})
+			if (ra[i] >= 1.f && random::uniform() < ra[i] / (ra[0] + ra[1] + ra[2]))
+				first = i;
+		json_array_append_new(rs, json_real(R[first]));
+		for (int i = 0; i < 3; i++)
+			if (i != first && ra[i] >= 1.f && !(first == 1 && i != 1))
+				json_array_append_new(rs, json_real(R[i]));
+		json_object_set_new(o, "ratios", rs);
+		// KISTE's ids: GENRE 5, DECADE 6, SOURCE 8. What it is set to stays; only where it says ALL HIRN has a say.
+		auto pv = [&](int id) { return id < (int) k->params.size() ? (int) std::round(k->params[id].getValue()) : 0; };
+		bool anyGenre = pv(5) == 0;
+		bool free = anyGenre && pv(6) == 0 && str(pKiste.j, "folder").empty() && str(pKiste.j, "pickDir").empty() && pv(8) != 0;
+		json_t* fs = json_array();
+		std::string now = slashes(str(pKiste.j, "file"));
+		if (free) {
+			std::vector<std::string> f;
+			if (habit) {
+				std::vector<const Brain::Loop*> v;
+				std::vector<float> w;
+				for (const Brain::Loop& l : brain.loops)
+					if (l.style == styleKey(curStyle) && l.w > 0.f && l.local && l.file != now)
+						v.push_back(&l), w.push_back(l.w);
+				for (int n = 0; n < 3; n++) {
+					int i = pickBy(w, 0.6f + 2.f * t);
+					if (i < 0)
+						break;
+					w[i] = 0.f;
+					if (random::uniform() < 0.35f && Crate::isFile(v[i]->file))
+						f.push_back(v[i]->file); // the song itself again
+					else
+						f.push_back(anySong(system::getDirectory(v[i]->file))); // one beside it
+				}
+			}
+			std::string own;
+			{
+				std::lock_guard<std::mutex> lk(crate.mx);
+				own = crate.setDir[K_LOOPS]; // (only if he set one)
+			}
+			if (!own.empty())
+				for (int n = 0; n < 3; n++)
+					f.insert(random::uniform() < 0.5f ? f.begin() : f.end(), anySong(own));
+			for (const std::string& x : f)
+				if (!x.empty() && x != now)
+					json_array_append_new(fs, json_string(x.c_str()));
+		}
+		json_object_set_new(o, "files", fs);
+		if (anyGenre && habit) {
+			auto g = brain.genres.find(styleKey(curStyle));
+			if (g != brain.genres.end()) {
+				std::vector<std::string> v;
+				std::vector<float> w;
+				for (auto& x : g->second)
+					v.push_back(x.first), w.push_back(x.second);
+				int i = pickBy(w, 0.6f + 2.f * t);
+				if (i >= 0)
+					json_object_set_new(o, "genre", json_string(v[i].c_str()));
+			}
+		}
+		pKiste.ask(o);
+	}
+	void askCrate() {
+		Crate::Ask a;
+		a.taste = hm->taste(), a.bpm = projBpm();
+		a.ratio = brain.ratioOf(curStyle, {{0.f, 1.f, 0.5f}}); // (170 at 85 is fine from the start)
+		if (job.kit && pSchlag.knows) {
+			a.kit = 0xff;
+			for (int t = 0; t < 8; t++) {
+				auto it = brain.kits.find(Brain::kitKey(curStyle, t));
+				if (it != brain.kits.end())
+					a.liked[t] = it->second;
+				a.now[t] = trackFile(t);
+			}
+		}
+		if (job.brk && pBreak.knows) {
+			a.brk = true, a.nowBreak = str(pBreak.j, "path");
+			auto it = brain.breaks.find(styleKey(curStyle));
+			if (it != brain.breaks.end())
+				a.likedBreaks = it->second;
+		}
+		if (a.kit || a.brk) {
+			askedKit = a.kit, askedBrk = a.brk;
+			crate.request(a);
+		}
+	}
+	bool askedKit = false, askedBrk = false;
+	void takeCrate() {
+		Crate::Answer r;
+		if (!crate.take(r) || (!askedKit && !askedBrk))
+			return;
+		std::string s;
+		if (askedKit) {
+			json_t *o = json_object(), *ts = json_array();
+			std::string pack;
+			for (int t = 0; t < 8; t++)
+				if (!r.file[t].empty()) {
+					json_array_append_new(ts, json_pack("{s:i,s:s}", "t", t, "file", r.file[t].c_str()));
+					if (pack.empty())
+						pack = system::getFilename(system::getDirectory(r.file[t]));
+				}
+			bool any = json_array_size(ts) > 0;
+			json_object_set_new(o, "tracks", ts);
+			if (any)
+				pSchlag.ask(o), wantSchlagUndo = true;
+			else
+				json_decref(o);
+			s = any ? "KIT · " + pack : crate.scanning ? "KIT: READING THE FOLDERS" : "KIT: SET THE FOLDERS (RIGHT-CLICK)";
+		}
+		if (askedBrk) {
+			if (!r.brk.empty()) {
+				pBreak.ask(json_pack("{s:s}", "file", r.brk.c_str()));
+				wantBreakUndo = true;
+			}
+			s += (s.empty() ? "" : "  ") + (!r.brk.empty() ? "BREAK · " + system::getStem(r.brk) : std::string(crate.scanning ? "BREAK: READING THE FOLDERS" : "BREAK: NONE FITS"));
+		}
+		say(s);
 	}
 	void jobStep() {
 		if (job.step < 0)
@@ -472,57 +862,156 @@ struct HirnWidget : ModuleWidget {
 		double now = system::getTime();
 		if (now < job.at)
 			return;
-		Module* c = chop();
-		if (!c) {
+		Module* c = pChop.get();
+		if (!c && (job.sty || job.patt)) {
 			job.step = -1;
 			return;
 		}
 		const Pick& p = job.p;
-		bool sty = hm->params[Hirn::WSTYLE_PARAM].getValue() > 0.5f && p.style >= 0;
-		bool bpm = hm->params[Hirn::WBPM_PARAM].getValue() > 0.5f && p.bpm > 20.f;
-		bool patt = hm->params[Hirn::WPATT_PARAM].getValue() > 0.5f;
 		switch (job.step) {
 			case 0: // ERA
-				if (sty && (curStyle < 0 || STYLES[curStyle].era != STYLES[p.style].era))
+				if (job.sty && (curStyle < 0 || STYLES[curStyle].era != STYLES[p.style].era))
 					param(c, C_ERA, nudge((float) STYLES[p.style].era / (NUM_ERAS - 1)));
-				job.step = 1, job.at = now + (sty ? 0.5 : 0.0);
+				job.step = 1, job.at = now + (job.sty ? 0.5 : 0.0);
 				break;
 			case 1: { // STYLE in the era
-				if (sty) {
+				if (job.sty) {
 					int idx, n;
 					inEra(p.style, idx, n);
 					if (n > 1)
 						param(c, C_STYLE, nudge((float) idx / (n - 1)));
 				}
-				job.step = 2, job.at = now + (sty ? 0.5 : 0.0);
+				job.step = 2, job.at = now + (job.sty ? 0.5 : 0.0);
 				break;
 			}
-			case 2: // BPM (after the style: it sets its own)
-				if (bpm)
+			case 2: // the tempo he likes in it (after the style: it sets its own)
+				if (job.sty && p.bpm > 20.f)
 					param(c, C_BPM, p.bpm);
 				job.step = 3, job.at = now + 0.1;
 				break;
 			case 3:
-				if (patt) {
+				if (job.patt && !job.undo) {
 					param(c, C_NEWALL, 1.f);
 					releaseNewAt = now + 0.06;
 				}
-				job.step = -1;
-				std::string s = "NOW " + std::string(sty ? STYLES[p.style].shortName : "") + (bpm ? string::f(" · %.0f BPM", p.bpm) : "");
-				if (hm->params[Hirn::WFOLDER_PARAM].getValue() > 0.5f && !p.folder.empty())
-					s += " · LOAD " + p.folder;
-				say(s);
+				job.step = 4, job.at = now + (job.patt ? 0.4 : 0.1);
 				break;
+			case 4: { // the patterns kept (PATT), or the one before (UNDO)
+				readChop();
+				if (job.undo) {
+					if (undo.chop && pChop.knows) {
+						json_t* o = json_object();
+						json_object_set(o, "pattern", undo.chop);
+						json_object_set(o, "modes", undo.chop);
+						json_object_set_new(o, "mask", json_integer(63));
+						pChop.ask(o);
+					}
+				} else if (job.patt && pChop.knows) {
+					int lk = (int) pChop.info("locks");
+					float mem = 0.1f + 0.8f * (1.f - hm->taste());
+					int root = (int) numb(pChop.j, "keyRoot");
+					bool minor = json_is_true(json_object_get(pChop.j, "keyMinor"));
+					json_t* d = !(lk & 1) && random::uniform() < mem ? recall(curStyle, true, root, minor) : nullptr;
+					json_t* h = !(lk & 14) && !json_is_true(json_object_get(pChop.j, "lockChords")) && random::uniform() < mem
+					                ? recall(curStyle, false, root, minor) : nullptr;
+					for (int i = 0; i < 2; i++)
+						if (json_t* x = i ? h : d) {
+							json_t* o = json_object();
+							json_object_set_new(o, "pattern", x);
+							json_object_set_new(o, "mask", json_integer(i ? 2 | 4 | 8 | 32 : 1));
+							pattAsk[i] = o;
+						}
+				}
+				job.step = 5, job.at = now + (job.undo ? 0.3 : 0.0);
+				break;
+			}
+			case 5: // one after the other (the pattern goes through GENRA CHOP's audio thread)
+				for (json_t*& o : pattAsk)
+					if (o) {
+						pChop.ask(o);
+						o = nullptr;
+						job.at = now + 0.15;
+						return;
+					}
+				job.step = 6;
+				break;
+			case 6: {
+				job.step = -1;
+				if (job.undo) {
+					breakBack();
+					undo.clear();
+					break;
+				}
+				std::string s = "NOW ";
+				if (job.sty)
+					s += string::uppercase(STYLES[p.style].shortName) + string::f(" · %.0f BPM", p.bpm);
+				if (job.patt)
+					s += std::string(job.sty ? " · " : "") + "PATT";
+				if (job.sty || job.patt)
+					say(s);
+				if (job.loop) {
+					askKiste();
+					if (!job.sty && !job.patt)
+						say("KISTE LOOKS FOR A LOOP");
+				}
+				if (job.kit || job.brk)
+					askCrate();
+				break;
+			}
 		}
 	}
+	json_t* pattAsk[2] = {nullptr, nullptr};
+	/** UNDO, last: a new style makes BREAK write a new pattern, so its own comes back after it. */
+	void breakBack() {
+		if (undo.brk && wantBreakUndo)
+			if (Module* b = pBreak.get()) { // BREAK as it was, its pattern and slots too (as a preset; its MIDI input stays)
+				json_t *d = json_copy(undo.brk), *r = json_object();
+				json_object_del(d, "midi");
+				json_object_set_new(r, "plugin", json_string(b->model->plugin->slug.c_str()));
+				json_object_set_new(r, "model", json_string(b->model->slug.c_str()));
+				json_object_set_new(r, "data", d);
+				APP->engine->moduleFromJson(b, r);
+				json_decref(r);
+			}
+		wantBreakUndo = false;
+	}
 	void doUndo() {
-		if (!undo.ok)
+		if (!undo.ok || job.step >= 0) {
+			if (!undo.ok)
+				say("NOTHING TO UNDO");
 			return;
+		}
+		undo.ok = false;
+		askedKit = askedBrk = false; // (an answer still on its way is not taken)
+		if (undo.loop)
+			pKiste.ask(json_pack("{s:b}", "back", 1));
+		if (undo.schlag && wantSchlagUndo) { // the samples, folders and rolls; the knobs stay as they are now
+			json_t *r = json_object(), *ts = json_deep_copy(json_object_get(undo.schlag, "tracks"));
+			size_t i;
+			json_t* t;
+			json_array_foreach(ts, i, t) {
+				json_object_del(t, "knobs");
+				json_object_del(t, "values");
+			}
+			json_object_set_new(r, "tracks", ts);
+			json_t* o = json_object();
+			json_object_set_new(o, "restore", r);
+			pSchlag.ask(o);
+		}
+		wantSchlagUndo = false;
 		Pick p;
 		p.style = undo.style, p.bpm = undo.bpm;
-		undo.ok = false;
-		job.p = p, job.step = 0, job.at = system::getTime();
+		bool c = undo.chop, sty = c && undo.style >= 0 && curStyle != undo.style;
 		say("UNDO");
+		if (!c) {
+			breakBack();
+			undo.clear();
+			return;
+		}
+		job = Job();
+		job.p = p, job.undo = true, job.sty = sty, job.step = 0, job.at = system::getTime();
+		if (!sty && undo.bpm > 20.f)
+			param(pChop.get(), C_BPM, undo.bpm);
 	}
 
 	void step() override {
@@ -530,16 +1019,29 @@ struct HirnWidget : ModuleWidget {
 		if (!hm)
 			return;
 		double now = system::getTime();
-		Module* c = chop();
+		Module* c = pChop.get();
 		bool learn = hm->params[Hirn::LEARN_PARAM].getValue() > 0.5f;
 		// the jacks
 		if (hm->req[0].exchange(0) % 2)
 			hm->params[Hirn::LEARN_PARAM].setValue(learn ? 0.f : 1.f);
 		int likeJ = hm->req[1].exchange(0), skipJ = hm->req[2].exchange(0), suggJ = hm->req[3].exchange(0);
 		// GENRA CHOP's state: once a second
-		if (c && now - lastPoll > 1.0) {
+		if (now - lastPoll > 1.0) {
+			float dt = (float) std::min(2.0, now - lastPoll);
 			lastPoll = now;
-			read(c);
+			pChop.find();
+			c = pChop.get();
+			readChop();
+			pollOthers(learn, dt);
+			if (pChop.knows) { // a track locked: its pattern is worth keeping
+				int lk = (int) pChop.info("locks"), nw = locks >= 0 ? lk & ~locks : 0;
+				if (learn && (nw & 1))
+					keepPatt(true, 1.f);
+				if (learn && (nw & 14))
+					keepPatt(false, 1.f);
+				locks = lk;
+			}
+			if (c) {
 			bool same = curStyle == stStyle && std::fabs(curBpm - stBpm) < 0.6f && curFolder == stFolder;
 			if (!same) {
 				// what was kept for 8 s or more counts (longer: a bit more)
@@ -554,12 +1056,16 @@ struct HirnWidget : ModuleWidget {
 				brain.learn(curStyle, curBpm, curFolder, 0.5f);
 				nextValid = false;
 			}
+			}
 		}
 		// LOCK = good, NEW ALL = not quite (GENRA CHOP's buttons)
 		if (c && c->params.size() > (size_t) C_NEWALL) {
 			bool lk = c->params[C_LOCK].getValue() > 0.5f, nw = c->params[C_NEWALL].getValue() > 0.5f;
-			if (learn && lk && !prevLock)
+			if (learn && lk && !prevLock) {
 				brain.judge(curStyle, curFolder, 0.7f), nextValid = false;
+				if (pChop.j && !json_is_true(json_object_get(pChop.j, "lockChords"))) // (the state before the press)
+					keepPatt(false, 1.f);
+			}
 			if (learn && nw && !prevNew && releaseNewAt < 0)
 				brain.judge(curStyle, "", -0.2f), nextValid = false;
 			prevLock = lk, prevNew = nw;
@@ -576,29 +1082,30 @@ struct HirnWidget : ModuleWidget {
 			return e;
 		};
 		if (edge(Hirn::LIKE_PARAM, prevLike) || likeJ) {
+			readChop();
 			brain.judge(curStyle, curFolder, 3.f);
+			judgeOthers(true);
 			nextValid = false;
 			say("LIKE · " + std::string(curStyle >= 0 ? STYLES[curStyle].shortName : ""));
 		}
 		bool skip = edge(Hirn::SKIP_PARAM, prevSkip) || skipJ;
 		if (skip) {
 			brain.judge(curStyle, curFolder, -1.5f);
+			judgeOthers(false);
 			nextValid = false;
 		}
 		if (!nextValid) {
-			next = think(false);
+			next = think();
 			nextValid = true;
 		}
 		if (edge(Hirn::SUGG_PARAM, prevSugg) || suggJ || skip) {
-			if (c) {
-				apply(next);
-				next = think(true);
-			} else
-				say("NO GENRA CHOP IN THE RACK");
+			apply(next);
+			next = think();
 		}
 		if (edge(Hirn::UNDO_PARAM, prevUndo))
 			doUndo();
 		jobStep();
+		takeCrate();
 		// FORGET: held 2 s
 		if (hm->params[Hirn::FORGET_PARAM].getValue() > 0.5f) {
 			if (forgetFrom < 0)
@@ -628,7 +1135,32 @@ struct HirnWidget : ModuleWidget {
 			for (int i = 0; i < 3; i++)
 				sub->addChild(createCheckMenuItem(L[i], "", [=]() { return m->look == i; }, [=]() { m->look = i; }));
 		}));
-		menu->addChild(createMenuLabel("What HIRN learned: " + Brain::path()));
+		menu->addChild(createSubmenuItem("Folders (KIT, BREAK, LOOP)", "", [=](Menu* sub) {
+			sub->addChild(createMenuLabel("Each with all its sub folders. Not set: HIRN finds them by their names."));
+			for (int k = 0; k < NUM_KINDS; k++) {
+				std::string set, used;
+				int n;
+				{
+					std::lock_guard<std::mutex> lk(crate.mx);
+					set = crate.setDir[k], used = crate.shown[k], n = crate.count[k];
+				}
+				std::string r = !set.empty() ? set : k == K_LOOPS ? "KISTE's own" : used.empty() ? "not found" : "auto: " + used;
+				if (n > 0 && k != K_LOOPS)
+					r += string::f("  (%d)", n);
+				sub->addChild(createSubmenuItem(KIND_NAME[k], r, [=](Menu* s2) {
+					s2->addChild(createMenuItem("Choose a folder…", "", [=]() {
+						std::string from = !set.empty() ? set : used;
+						char* p = osdialog_file(OSDIALOG_OPEN_DIR, from.empty() ? nullptr : from.c_str(), nullptr, nullptr);
+						if (p) {
+							crate.setFolder(k, p);
+							std::free(p);
+						}
+					}));
+					s2->addChild(createCheckMenuItem("Find it by itself", "", [=]() { return set.empty(); }, [=]() { crate.setFolder(k, ""); }));
+				}));
+			}
+		}));
+		menu->addChild(createMenuLabel("What HIRN learned: " + system::getDirectory(Brain::path())));
 	}
 };
 
@@ -640,16 +1172,16 @@ void Face::draw(const DrawArgs& args) {
 	rect(vg, 0, 0, PW, 1.6f, P.top);
 	// the head
 	text(vg, 4, 10.2f, "HIRN", 8.f, P.ink, NVG_ALIGN_LEFT, 0.5f);
-	rect(vg, 27.2f, 3.4f, 1.2f, 7.f, P.red, 0.2f);
-	text(vg, 29.8f, 6.f, "GENRA CHOP", 1.8f, P.dim, NVG_ALIGN_LEFT, 0.35f);
-	text(vg, 29.8f, 9.5f, "AI ASSIST", 1.8f, P.dim, NVG_ALIGN_LEFT, 0.35f);
+	rect(vg, 28.f, 3.4f, 1.2f, 7.f, P.red, 0.2f);
+	text(vg, 30.8f, 6.f, "GENRA CHOP", 1.8f, P.dim, NVG_ALIGN_LEFT, 0.35f);
+	text(vg, 30.8f, 9.5f, "AI ASSIST", 1.8f, P.dim, NVG_ALIGN_LEFT, 0.35f);
 	// the display
 	rect(vg, 3, 13.f, PW - 6, 33.f, P.graph, 1.f);
 	rect(vg, 4.2f, 14.2f, PW - 8.4f, 30.6f, P.lcd, 0.6f);
 	NVGcolor L = P.lcdink;
 	if (!w || !m) {
 		text(vg, 6, 18.f, "LEARNED  1 284 MOVES", 1.9f, L, NVG_ALIGN_LEFT, 0.12f);
-		text(vg, 6, 41.6f, "NEXT ▶ LO-FI · 88 BPM · Dusty Keys", 1.9f, L, NVG_ALIGN_LEFT, 0.1f);
+		text(vg, 6, 41.6f, "NEXT ▶ LO-FI · 88 BPM · LOOP KIT", 1.9f, L, NVG_ALIGN_LEFT, 0.1f);
 	} else {
 		const Brain& b = w->brain;
 		bool learn = m->params[Hirn::LEARN_PARAM].getValue() > 0.5f;
@@ -673,7 +1205,7 @@ void Face::draw(const DrawArgs& args) {
 				rect(vg, 26.f, y - 0.2f, (PW - 43) * top[k].first / mx, 1.8f, L, 0.3f);
 				text(vg, PW - 6, y + 1.5f, string::f("%.0f%%", 100.f * top[k].first / tot), 1.8f, L, NVG_ALIGN_RIGHT, 0.1f);
 			} else if (k == 0)
-				text(vg, 6, y + 1.5f, w->chopId >= 0 ? "PLAY - HIRN WATCHES" : "NO GENRA CHOP IN THE RACK", 1.8f, L, NVG_ALIGN_LEFT, 0.1f);
+				text(vg, 6, y + 1.5f, w->pChop.id >= 0 ? "PLAY - HIRN WATCHES" : "NO GENRA CHOP IN THE RACK", 1.8f, L, NVG_ALIGN_LEFT, 0.1f);
 		}
 		// a dashed line
 		for (float x = 6; x < PW - 6; x += 1.2f)
@@ -689,18 +1221,25 @@ void Face::draw(const DrawArgs& args) {
 			if (f.second > fw)
 				fw = f.second, fav = f.first;
 		if (!fav.empty())
-			l3 += (l3.empty() ? "" : "   ") + std::string("FOLDER ") + (fav.size() > 14 ? fav.substr(0, 14) : fav);
-		text(vg, 6, 37.4f, l3, 1.8f, L, NVG_ALIGN_LEFT, 0.1f);
+			l3 += (l3.empty() ? "" : "   ") + std::string("FOLDER ") + fav;
+		text(vg, 6, 37.4f, fit(vg, l3, 1.8f, PW - 12), 1.8f, L, NVG_ALIGN_LEFT, 0.1f);
 		std::string l4;
-		if (system::getTime() - w->noteAt < 4.0)
+		if (system::getTime() - w->noteAt < 5.0)
 			l4 = w->note;
-		else if (w->nextValid && w->next.style >= 0) {
-			l4 = "NEXT ▶ " + string::uppercase(STYLES[w->next.style].shortName) + string::f(" · %.0f BPM", w->next.bpm);
-			if (!w->next.folder.empty())
-				l4 += " · " + w->next.folder;
+		else if (w->nextValid && w->next.style >= 0) { // NEXT: the style with its tempo, and what else SUGGEST does
+			if (m->params[Hirn::WSTYLE_PARAM].getValue() > 0.5f)
+				l4 = string::uppercase(STYLES[w->next.style].shortName) + string::f(" · %.0f BPM", w->next.bpm);
+			std::string more;
+			const std::pair<int, const char*> WH[4] = {{Hirn::WPATT_PARAM, "PATT"}, {Hirn::WLOOP_PARAM, "LOOP"}, {Hirn::WKIT_PARAM, "KIT"}, {Hirn::WBREAK_PARAM, "BREAK"}};
+			for (auto& x : WH)
+				if (m->params[x.first].getValue() > 0.5f)
+					more += std::string(more.empty() ? "" : " ") + x.second;
+			if (!more.empty())
+				l4 += (l4.empty() ? "" : " · ") + more;
+			if (!l4.empty())
+				l4 = "NEXT ▶ " + l4;
 		}
-		if (l4.size() > 40)
-			l4 = l4.substr(0, 40);
+		l4 = fit(vg, l4, 1.9f, PW - 12);
 		text(vg, 6, 41.6f, l4, 1.9f, L, NVG_ALIGN_LEFT, 0.1f);
 	}
 	// the sections
@@ -708,26 +1247,35 @@ void Face::draw(const DrawArgs& args) {
 		rect(vg, 3, y, PW - 6, h, P.sec, 1.f);
 		rect(vg, 3, y, PW - 6, 5.f, P.graph, 1.f);
 		rect(vg, 3, y + 2.8f, PW - 6, 2.2f, P.graph);
+		nvgBeginPath(vg);
+		nvgRoundedRect(vg, mm2px(3), mm2px(y), mm2px(PW - 6), mm2px(h), mm2px(1.f));
+		nvgStrokeColor(vg, P.edge);
+		nvgStrokeWidth(vg, mm2px(0.3f));
+		nvgStroke(vg);
 		text(vg, PW / 2, y + 3.6f, name, 1.8f, P.cream, NVG_ALIGN_CENTER, 0.35f);
 	};
 	section(48.f, 17.f, "LEARN");
 	text(vg, 3 + (PW - 6) * 3.5f / 4, 63.6f, "HOLD", 1.8f, P.dim);
 	section(67.f, 34.f, "SUGGEST");
-	// the knob's ring
-	nvgBeginPath(vg);
-	nvgCircle(vg, mm2px(17.f), mm2px(83.f), mm2px(8.6f));
-	nvgStrokeColor(vg, P.acc);
-	nvgStrokeWidth(vg, mm2px(0.6f));
-	nvgStroke(vg);
+	// the knob's ring, dotted
+	for (int i = 0; i < 72; i++) {
+		float a = i * 2.f * M_PI / 72.f;
+		nvgBeginPath(vg);
+		nvgMoveTo(vg, mm2px(17.f + 8.3f * std::cos(a)), mm2px(83.f + 8.3f * std::sin(a)));
+		nvgLineTo(vg, mm2px(17.f + 8.9f * std::cos(a)), mm2px(83.f + 8.9f * std::sin(a)));
+		nvgStrokeColor(vg, P.acc);
+		nvgStrokeWidth(vg, mm2px(0.3f));
+		nvgStroke(vg);
+	}
 	text(vg, 17.f, 95.6f, "TASTE", 2.f, P.ink);
-	text(vg, 7.8f, 98.6f, "HABIT", 1.8f, P.dim, NVG_ALIGN_LEFT);
-	text(vg, 26.2f, 98.6f, "SURPRISE", 1.8f, P.dim, NVG_ALIGN_RIGHT);
-	text(vg, 52.f, 74.8f, "SUGGEST WHAT", 1.8f, P.dim);
+	text(vg, 6.8f, 98.6f, "HABIT", 1.8f, P.dim, NVG_ALIGN_LEFT);
+	text(vg, 27.4f, 98.6f, "SURPRISE", 1.8f, P.dim, NVG_ALIGN_RIGHT);
+	text(vg, 52.3f, 74.2f, "SUGGEST WHAT", 1.8f, P.dim);
 	// the jacks' names
 	float J = (PW - 8) / 5;
 	const char* JN[5] = {"LEARN", "LIKE", "SKIP", "SUGG", "TASTE"};
 	for (int i = 0; i < 5; i++)
-		text(vg, 4 + J * (i + 0.5f), 113.4f, JN[i], 2.f, P.ink);
+		text(vg, 4 + J * (i + 0.5f), 114.2f, JN[i], 2.f, P.ink);
 	rect(vg, 3, 116.4f, PW - 6, 10.f, P.plate, 1.f);
 	text(vg, PW / 2, 120.6f, "MIDI-MAP · PUSH 2 PAGE HIRN", 1.8f, P.platet, NVG_ALIGN_CENTER, 0.2f);
 	text(vg, PW / 2, 124.4f, "← SITS RIGHT OF GENRA CHOP", 1.8f, P.platet, NVG_ALIGN_CENTER, 0.2f);

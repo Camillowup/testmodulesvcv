@@ -1,7 +1,7 @@
 {
   "slug": "GenraHirn",
   "name": "GENRA Hirn",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "license": "GPL-3.0-only",
   "brand": "Genra",
   "author": "Bastian Ofner",
@@ -16,7 +16,7 @@
     {
       "slug": "Hirn",
       "name": "HIRN",
-      "description": "A small AI next to GENRA CHOP: learns from your decisions only (the style you keep, the BPM, the sample folder, LOCK and NEW ALL, LIKE and SKIP) and suggests the next style, tempo and folder. TASTE from habit to surprise. What it learned stays in one small file for every patch.",
+      "description": "A small AI next to GENRA CHOP: learns from your decisions only (in GENRA CHOP, KISTE, SCHLAG and BREAK) and suggests the next style, pattern, loop, drum kit and break. TASTE from habit to surprise, UNDO for all of it. What it learned stays in Rack's user folder for every patch.",
       "tags": [
         "Utility",
         "Sequencer"

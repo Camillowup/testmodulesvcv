@@ -14,6 +14,8 @@ schmal wie möglich. Alle Dropdown-Felder wechseln auch per Mausrad.
 
 ## Stand
 
+- 22.12.2026: **GENRA Hirn 2.1.0** (Entwurf 3): Schalter STYLE, PATT, LOOP, KIT, BREAK; lernt auch von KISTE, SCHLAG und
+  BREAK; Ordner je Art per Rechtsklick; UNDO für alles. Braucht GENRA CHOP 2.42.0 (Anschluss `hirnDo` in dataFromJson).
 - 17.12.2026: **GENRA Hirn 2.0.0** (Ordner `genra-hirn/`): HIRN, die KI neben GENRA CHOP (Entwurf 1). Lernt Stil, BPM und
   Sample-Ordner aus Bastians Entscheidungen, schlägt vor (ERA/STYLE-Felder und BPM von GENRA CHOP), UNDO, FORGET.
   Von aussen: den Ordner kann HIRN nur anzeigen, nicht laden. Später: 9. Seite in MAP-PUSH.
