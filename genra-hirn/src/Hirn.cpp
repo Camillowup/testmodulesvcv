@@ -4,7 +4,9 @@
 //   GENRA CHOP  style, BPM, sample folder, LOCK / NEW ALL; the patterns kept (LOCK, LIKE)
 //   KISTE       the songs kept (KEEP, on a PAD, playing on), their genre, their tempo against the project's
 //   SCHLAG      the samples kept on each track, RND ALL kept or undone
-//   BREAK       the loops kept and their tempo against the project's
+//   BREAK       the loops kept and their tempo against the project's, /2 and x2 (2.2.0)
+// 2.2.0 (23 Dec 2026): the kinds of GENRA CHOP's tracks per style (set with SUGGEST), the chop track's patterns, and the
+// kind HIRN of GENRA CHOP 2.43: HIRN hands it the patterns kept in the style playing, GENRA CHOP builds lines from them.
 // What it learned is in Rack's user folder (Brain.hpp), the same for every patch; FORGET (hold) clears it. Panel:
 // Project-2501 entwuerfe/hirn/hirn_entwurf3.png, 14 HP, light and dark.
 // A plugin of its own: it reads the modules' saved state once a second (dataToJson; the key "hirn" says that a module
@@ -69,7 +71,7 @@ struct Hirn : Module {
 		configSwitch(WSTYLE_PARAM, 0.f, 1.f, 1.f, "STYLE: SUGGEST changes the style, with the tempo you like in it", {"Off", "On"});
 		configParam(WBPM_PARAM, 0.f, 1.f, 1.f, "(not used)");
 		configParam(WFOLDER_PARAM, 0.f, 1.f, 1.f, "(not used)");
-		configSwitch(WPATT_PARAM, 0.f, 1.f, 0.f, "PATT: SUGGEST makes a new pattern (NEW ALL), also with drums, basslines and melodies you kept", {"Off", "On"});
+		configSwitch(WPATT_PARAM, 0.f, 1.f, 0.f, "PATT: SUGGEST makes a new pattern (NEW ALL) with the tracks' kinds you like in the style, also with drums, basslines and melodies you kept", {"Off", "On"});
 		configSwitch(WLOOP_PARAM, 0.f, 1.f, 1.f, "LOOP: SUGGEST lets KISTE fetch a loop that fits (its kind as chosen in KISTE)", {"Off", "On"});
 		configSwitch(WKIT_PARAM, 0.f, 1.f, 1.f, "KIT: SUGGEST puts samples into SCHLAG (from the whole folder of each kind)", {"Off", "On"});
 		configSwitch(WBREAK_PARAM, 0.f, 1.f, 0.f, "BREAK: SUGGEST loads a loop that fits into BREAK (from Drum Loops and Breaks)", {"Off", "On"});
@@ -411,13 +413,13 @@ struct HirnWidget : ModuleWidget {
 
 	// ---- learning from GENRA CHOP's patterns
 	/** The pattern's drums, or its bass, melody, pads and chords, as one text ("": nothing in it). */
-	std::string pattText(bool drums) {
+	std::string pattText(bool drums, bool chops = false) {
 		json_t* j = pChop.j;
 		if (!j)
 			return "";
 		json_t* r = json_object();
 		size_t n = 0;
-		for (const char* k : drums ? std::vector<const char*>{"drums"} : std::vector<const char*>{"bass", "mel", "padEvents", "bars"})
+		for (const char* k : chops ? std::vector<const char*>{"chops"} : drums ? std::vector<const char*>{"drums"} : std::vector<const char*>{"bass", "mel", "padEvents", "bars"})
 			if (json_t* a = json_object_get(j, k)) {
 				json_object_set(r, k, a);
 				if (std::strcmp(k, "bars") && std::strcmp(k, "padEvents"))
@@ -439,6 +441,106 @@ struct HirnWidget : ModuleWidget {
 		if (pChop.j)
 			brain.learnPatt(curStyle, pattText(drums), (int) numb(pChop.j, "keyRoot"), json_is_true(json_object_get(pChop.j, "keyMinor")), drums, w);
 	}
+	void keepChops(float w) { // 2.2.0: the chop track, with the sample it was made with
+		if (pChop.j)
+			brain.learnPatt(curStyle, pattText(false, true), (int) numb(pChop.j, "keyRoot"), json_is_true(json_object_get(pChop.j, "keyMinor")),
+			                false, w, true, slashes(str(pChop.j, "sample")));
+	}
+	// ---- 2.2.0: the kinds of the tracks (drums, bass, melody, pads, chops), as GENRA CHOP saves them
+	int stArt[5] = {-99, -99, -99, -99, -99}, artStyle = -1;
+	double artAt[5] = {};
+	bool artHand[5] = {}; // changed by him while the style stayed
+	/** The melody's kind: its motif group (-1 AUTO, 0…), 1000: HIRN. */
+	int artNow(int t) {
+		static const char* const K[5] = {"groove", "bassMode", "motivSel", "padMode", "chopPat"};
+		if (t == 2 && (int) numb(pChop.j, "melMode") == 4)
+			return 1000;
+		return (int) numb(pChop.j, K[t], t == 2 ? -1.f : 0.f);
+	}
+	void watchArts(bool learn, double now) {
+		if (!pChop.knows || curStyle < 0)
+			return;
+		for (int t = 0; t < 5; t++) {
+			int a = artNow(t);
+			if (a != stArt[t] || artStyle != curStyle) {
+				if (learn && stArt[t] != -99 && now - artAt[t] >= 8.0)
+					brain.learnArt(artStyle, t, stArt[t], artHand[t] ? 2.f : 0.5f);
+				artHand[t] = stArt[t] != -99 && artStyle == curStyle && job.step < 0 && now > artQuiet;
+				stArt[t] = a, artAt[t] = now;
+			} else if (learn && now - artAt[t] >= 90.0) { // staying with it is a vote too
+				brain.learnArt(curStyle, t, a, artHand[t] ? 1.f : 0.3f);
+				artAt[t] = now;
+			}
+		}
+		artStyle = curStyle;
+	}
+	double artQuiet = 0; // (until then a change is HIRN's own)
+	void judgeArts(float w) {
+		if (pChop.knows)
+			for (int t = 0; t < 5; t++)
+				brain.learnArt(curStyle, t, artNow(t), w);
+	}
+	/** SUGGEST: the kinds he likes in the style; the locked tracks stay. */
+	void askArts() {
+		if (!pChop.knows)
+			return;
+		static const char* const K[5] = {"groove", "bassMode", "motivSel", "padMode", "chopPat"};
+		int lk = (int) pChop.info("locks");
+		json_t* m = json_object();
+		for (int t = 0; t < 5; t++) {
+			int a = lk >> t & 1 ? INT_MIN : brain.artOf(curStyle, t, hm->taste());
+			if (a == INT_MIN)
+				continue;
+			if (t == 2) {
+				json_object_set_new(m, "melMode", json_integer(a == 1000 ? 4 : 0));
+				if (a != 1000)
+					json_object_set_new(m, K[t], json_integer(a));
+			} else
+				json_object_set_new(m, K[t], json_integer(a));
+		}
+		artQuiet = system::getTime() + 3.0;
+		if (json_object_size(m)) {
+			json_t* o = json_object();
+			json_object_set_new(o, "modes", m);
+			json_object_set_new(o, "roll", json_integer(1));
+			pChop.ask(o);
+		} else
+			json_decref(m);
+	}
+	std::string linesSent;
+	int64_t linesTo = -1;
+	/** The patterns kept in the style playing, for GENRA CHOP's kind HIRN (only when they changed). */
+	void sendLines() {
+		if (!pChop.knows || pChop.info("v") < 2.f || curStyle < 0)
+			return;
+		json_t *o = json_object(), *a = json_array();
+		std::string sig = std::to_string(curStyle);
+		for (const Brain::Patt& p : brain.patts) {
+			if (p.style != styleKey(curStyle) || p.w <= 0.f)
+				continue;
+			json_error_t err;
+			json_t* js = json_loads(p.js.c_str(), 0, &err);
+			if (!js)
+				continue;
+			json_t* i = json_object();
+			json_object_set_new(i, "p", js);
+			json_object_set_new(i, "w", json_real(p.w));
+			json_object_set_new(i, "kind", json_integer(p.kind()));
+			json_object_set_new(i, "root", json_integer(p.root));
+			json_object_set_new(i, "minor", json_boolean(p.minor));
+			json_object_set_new(i, "sample", json_string(p.sample.c_str()));
+			json_array_append_new(a, i);
+			sig += string::f("|%d %.1f %zu", p.kind(), p.w, std::hash<std::string>()(p.js));
+		}
+		json_object_set_new(o, "style", json_integer(curStyle));
+		json_object_set_new(o, "lines", a);
+		if (sig == linesSent && linesTo == pChop.id) {
+			json_decref(o);
+			return;
+		}
+		linesSent = sig, linesTo = pChop.id;
+		pChop.ask(o);
+	}
 	std::string pattBefore[2]; // drums, harmony: before the suggestion
 	/** A pattern kept in this style (as a new reference), in the key playing now; nullptr: none. */
 	json_t* recall(int style, bool drums, int root, bool minor) {
@@ -446,7 +548,7 @@ struct HirnWidget : ModuleWidget {
 		std::vector<float> w;
 		const std::string& now = pattBefore[drums ? 0 : 1]; // (not the one that played: SUGGEST would change nothing)
 		for (const Brain::Patt& p : brain.patts)
-			if (p.drums == drums && p.style == styleKey(style) && p.w > 0.f && (drums || p.minor == minor) && p.js != now)
+			if (p.drums == drums && !p.chops && p.style == styleKey(style) && p.w > 0.f && (drums || p.minor == minor) && p.js != now)
 				v.push_back(&p), w.push_back(p.w);
 		int i = pickBy(w, 0.6f + 2.f * hm->taste());
 		if (i < 0)
@@ -499,11 +601,13 @@ struct HirnWidget : ModuleWidget {
 		}
 	}
 	/** A loop's tempo: as its name (or its folder's) says, else as the module found it (it may read 170 as 85). */
-	static float loopBpm(const std::string& file, float found) {
+	static float loopBpm(const std::string& file, float found, bool* said = nullptr) {
 		bool sure = false;
 		float b = nameBpm(system::getStem(file), sure);
 		if (!sure)
 			b = nameBpm(system::getFilename(system::getDirectory(file)), sure);
+		if (said)
+			*said = sure;
 		return sure ? b : found;
 	}
 	Brain::Loop loopNow() {
@@ -606,16 +710,39 @@ struct HirnWidget : ModuleWidget {
 			crate.addRoot(str(json_object_get(pBreak.j, "hirn"), "root"));
 			for (int k : {K_DLOOPS, K_BREAKS})
 				crate.setHint(k, f.empty() ? "" : system::getDirectory(f));
-			float b = loopBpm(f, pBreak.info("bpm"));
+			// how fast it plays against the project: its own tempo, or with WARP on what /2 and x2 make of it. A loop measured
+			// at the project's tempo without BPM in its name says nothing (BREAK reads 170 as 85)
+			bool said = false;
+			float found = pBreak.info("bpm"), real = loopBpm(f, found, &said), mul = pBreak.info("mul"), proj = projBpm();
+			bool warp = pBreak.info("warp") > 0.5f && mul > 0.1f && found > 20.f;
+			float b = warp ? proj * (real / found) / mul : real;
+			bool tells = said || (warp && std::fabs(mul - 1.f) > 0.01f) || std::fabs(std::log2(std::max(1.f, b) / proj)) > 0.6f;
+			if (!tells)
+				b = 0.f;
 			watch(wBreak, f, learn && chopRuns, dt, [&](int st, const std::string& x, float w) {
 				if (!learn || w <= 0.f)
 					return;
 				brain.learnBreak(st, x, w);
-				brain.learnRatio(st, x == f ? b : bLast, x == f ? projBpm() : bProj, w);
+				brain.learnRatio(st, x == f ? b : bLast, x == f ? proj : bProj, w, true);
 			});
-			bLast = b, bProj = projBpm();
+			// /2 or x2 pressed on the loop playing, and left so for 8 s: that is how he wants it in this style
+			double now = system::getTime();
+			if (f != mulFile || warp != mulWarp)
+				mulFile = f, mulWas = mul, mulAt = -1, mulWarp = warp;
+			else if (std::fabs(mul - mulWas) > 0.01f)
+				mulWas = mul, mulAt = now > artQuiet ? now : -1;
+			else if (mulAt >= 0 && now - mulAt >= 8.0) {
+				mulAt = -1;
+				if (learn && warp)
+					brain.learnRatio(curStyle, proj * (real / found) / mul, proj, 2.f, true);
+			}
+			bLast = b, bProj = proj;
 		}
 	}
+	std::string mulFile;
+	float mulWas = 1.f;
+	double mulAt = -1;
+	bool mulWarp = false;
 	float bLast = 0.f, bProj = 0.f; // BREAK's loop's tempo and the project's a second ago
 	/** LIKE / SKIP for what plays in the other modules (SKIP: only what SUGGEST may change). */
 	void judgeOthers(bool like) {
@@ -631,7 +758,9 @@ struct HirnWidget : ModuleWidget {
 		if (pBreak.knows && (like || on(Hirn::WBREAK_PARAM)))
 			brain.learnBreak(curStyle, str(pBreak.j, "path"), like ? 2.f : -1.f);
 		if (like)
-			keepPatt(true, 2.f), keepPatt(false, 2.f);
+			keepPatt(true, 2.f), keepPatt(false, 2.f), keepChops(2.f), judgeArts(1.5f);
+		else if (on(Hirn::WPATT_PARAM) || on(Hirn::WSTYLE_PARAM))
+			judgeArts(-0.4f);
 	}
 
 	// ---- the suggestion
@@ -803,7 +932,7 @@ struct HirnWidget : ModuleWidget {
 	void askCrate() {
 		Crate::Ask a;
 		a.taste = hm->taste(), a.bpm = projBpm();
-		a.ratio = brain.ratioOf(curStyle, {{0.f, 1.f, 0.5f}}); // (170 at 85 is fine from the start)
+		a.ratio = brain.ratioOf(curStyle, {{0.f, 1.f, 1.f}}, true); // (double time as good as the same from the start: 2.2.0)
 		if (job.kit && pSchlag.knows) {
 			a.kit = 0xff;
 			for (int t = 0; t < 8; t++) {
@@ -849,7 +978,18 @@ struct HirnWidget : ModuleWidget {
 		}
 		if (askedBrk) {
 			if (!r.brk.empty()) {
-				pBreak.ask(json_pack("{s:s}", "file", r.brk.c_str()));
+				// 2.2.0: he plays double time in this style: a slow loop gets WARP and /2 (UNDO takes both back)
+				std::array<float, 3> ra = brain.ratioOf(curStyle, {{0.f, 0.f, 0.f}}, true);
+				bool dbl = ra[2] >= 1.f && random::uniform() < ra[2] / (ra[0] + ra[1] + ra[2]);
+				bool said = false;
+				float real = nameBpm(system::getStem(r.brk), said);
+				if (!said) {
+					float d = nameBpm(system::getFilename(system::getDirectory(r.brk)), said);
+					if (said)
+						real = d;
+				}
+				pBreak.ask(json_pack("{s:s,s:f,s:i}", "file", r.brk.c_str(), "real", (double) real, "double", dbl ? 1 : 0));
+				artQuiet = system::getTime() + 6.0;
 				wantBreakUndo = true;
 			}
 			s += (s.empty() ? "" : "  ") + (!r.brk.empty() ? "BREAK · " + system::getStem(r.brk) : std::string(crate.scanning ? "BREAK: READING THE FOLDERS" : "BREAK: NONE FITS"));
@@ -890,6 +1030,11 @@ struct HirnWidget : ModuleWidget {
 				job.step = 3, job.at = now + 0.1;
 				break;
 			case 3:
+				if ((job.sty || job.patt) && !job.undo) { // the kinds he likes in it, and what the kind HIRN builds from
+					readChop();
+					sendLines();
+					askArts();
+				}
 				if (job.patt && !job.undo) {
 					param(c, C_NEWALL, 1.f);
 					releaseNewAt = now + 0.06;
@@ -1039,6 +1184,14 @@ struct HirnWidget : ModuleWidget {
 					keepPatt(true, 1.f);
 				if (learn && (nw & 14))
 					keepPatt(false, 1.f);
+				if (learn && (nw & 16))
+					keepChops(1.f);
+				if (learn && nw)
+					for (int t = 0; t < 5; t++)
+						if (nw >> t & 1)
+							brain.learnArt(curStyle, t, artNow(t), 1.f);
+				watchArts(learn, now);
+				sendLines();
 				locks = lk;
 			}
 			if (c) {
