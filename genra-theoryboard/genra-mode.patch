@@ -1,0 +1,666 @@
+diff --git a/scripts/run_tb_tests.py b/scripts/run_tb_tests.py
+index 371cb7e..38e9b9b 100644
+--- a/scripts/run_tb_tests.py
++++ b/scripts/run_tb_tests.py
+@@ -107,6 +107,9 @@ SUITES = {
+     'board': ['-Itests/tb/main_hal', 'src/tb/board.c', 'tests/tb/test_board.c'],
+     'main_loop': ['-Itests/tb/main_hal', *CORE, 'src/tb/settings.c', 'src/tb/sysex.c', 'src/tb/serial_midi.c',
+                   'src/tb/main.c', 'tests/tb/test_main.c'],
++    # GENRA mode (genra.h): main.c with pads and buttons pressed.
++    'genra': ['-Itests/tb/main_hal', '-DTB_GENRA_MAIN=1', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-unreachable-code', *CORE, 'src/tb/settings.c', 'src/tb/sysex.c',
++              'src/tb/serial_midi.c', 'src/tb/main.c', 'tests/tb/test_main.c'],
+     # 2.4.9: All Melody (the whole board one melody range): notes, range, menu, record, playing.
+     'all_melody': [*CORE, 'src/tb/settings.c', 'tests/tb/test_all_melody.c'],
+     # 2.4.12 (roadmap C): pitch bend per step.
+diff --git a/src/tb/controls.c b/src/tb/controls.c
+index f33e7b4..37248b1 100644
+--- a/src/tb/controls.c
++++ b/src/tb/controls.c
+@@ -2,6 +2,7 @@
+  * The controls' files: controls.c (the touch controllers' buttons, the board's state, layouts and
+  * pad settings), controls_menu.c (Settings), controls_buttons.c (playing buttons), controls_steps.c
+  * (the step screen) and controls_record.c (recording, capture); controls_internal.h joins them. */
++#include "genra.h"
+ #include "controls_internal.h"
+ #include "sequence.h"
+ #include "chord_detect.h"
+@@ -402,6 +403,11 @@ static void dispatch_press(tc_controls *c, tp_engine *e, uint32_t source, uint32
+  * (tc_board_button). Letting go doesn't use e. */
+ static void button_event(tc_controls *c, tp_engine *e, uint32_t source, uint32_t index, uint32_t logical, uint32_t aliases,
+                          bool pressed, bool conflict, uint32_t now) {
++    if(gm_button(c,e,source,index,logical,pressed,now)) { /* GENRA mode (genra.h); a release still lets go of what TBOSS held */
++        c->event_sequence=tc_inc(c->event_sequence); c->touched_at=now;
++        if(pressed) { if(logical<43u) c->presses[logical]=tc_inc(c->presses[logical]); return; }
++        e=NULL;
++    }
+     c->event_sequence=tc_inc(c->event_sequence);
+     c->last_source=source; c->last_index=index; c->last_aliases=aliases;
+     c->last_pressed=pressed ? 1u : 0u;
+diff --git a/src/tb/genra.c b/src/tb/genra.c
+new file mode 100644
+index 0000000..4fe3531
+--- /dev/null
++++ b/src/tb/genra.c
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later - GENRA mode (genra.h). */
++#include "genra.h"
++#include "engine.h"
++#include "layout.h"
++#include <string.h>
++#define GM_QUEUE 256u
++static bool on, armed_done;
++static uint8_t queue[GM_QUEUE][4];
++static uint32_t q_in, q_out;
++/* ---- the buttons ---- */
++static bool down5, down12, have_layout;
++static uint32_t both_at;
++static uint64_t told; /* the buttons whose press was sent */
++static tp_layout layout_before;
++/* ---- the pads: a touch is sensed above each pad's own resting level, as in engine_pads.c, more simply ---- */
++typedef struct { uint16_t rest, peak; uint8_t state, sent; uint32_t at; } gm_pad; /* state 0 up, 1 rising, 2 down, 3 wait for release */
++static gm_pad pads[TS_KEYS];
++static uint32_t reads, rest_at;
++gm_shown_state gm_shown; /* what the computer shows */
++#define color gm_shown.color
++#define light gm_shown.light
++#define text gm_shown.text
++#define flags gm_shown.flags
++#define heard_at gm_shown.heard_at
++#define heard gm_shown.heard
++#define dirty gm_shown.dirty
++bool gm_on(void) { return on; }
++static void send(uint8_t status, uint8_t a, uint8_t b) {
++    if (q_in - q_out >= GM_QUEUE) return; /* a computer that no longer reads: gm_forget comes, or it catches up */
++    uint8_t *p = queue[q_in % GM_QUEUE];
++    p[0] = (uint8_t)(status >> 4); p[1] = status; p[2] = a & 127u; p[3] = b & 127u;
++    q_in++;
++}
++bool gm_packet(uint8_t packet[4]) {
++    if (q_in == q_out) return false;
++    memcpy(packet, queue[q_out % GM_QUEUE], 4u);
++    return true;
++}
++void gm_sent(void) { if (q_in != q_out) q_out++; }
++void gm_forget(void) { q_out = q_in; heard = false; dirty = true; }
++
++bool gm_button(tc_controls *c, tp_engine *e, uint32_t source, uint32_t index, uint32_t logical, bool pressed, uint32_t now) {
++    bool five = source == TC_SCALE && index == 0u, twelve = source == TC_SCALE && index == 1u;
++    bool other = five ? down12 : down5;
++    (void)e;
++    if ((five || twelve) && pressed && !other && !on) { layout_before = tc_layout(c); have_layout = true; } /* 5 or 12 alone changes the scale: put back */
++    if (five) down5 = pressed;
++    if (twelve) down12 = pressed;
++    if (five || twelve) { both_at = now; armed_done = false; }
++    if (on) {
++        uint64_t bit = (uint64_t)1u << (logical & 63u);
++        if (pressed || (told & bit)) send(pressed ? 0x91u : 0x81u, (uint8_t)logical, pressed ? 127u : 0u); /* one held since before the mode: no end */
++        told = pressed ? told | bit : told & ~bit;
++        return true;
++    }
++    return (five || twelve) && pressed && other; /* the second of the two does nothing in TBOSS */
++}
++static uint8_t span7(uint32_t v, uint32_t lo, uint32_t hi) {
++    if (v <= lo || hi <= lo) return 0u;
++    return v >= hi ? 127u : (uint8_t)((v - lo) * 127u / (hi - lo));
++}
++bool gm_service(tc_controls *c, tp_engine *e, uint32_t now) {
++    if (!down5 || !down12 || armed_done || now - both_at < GM_HOLD_MS) return false;
++    armed_done = true;
++    if (!on && have_layout) (void)tc_set_layout(c, e, layout_before);
++    on = !on; told = 0u;
++    q_out = q_in; heard = false; send(0xBFu, GM_CC_STATE, on ? 1u : 0u); dirty = true;
++    memset(color, 0, sizeof color); memset(light, 0, sizeof light); memset(text, ' ', sizeof text); for (uint32_t i = 0; i < 4u; ++i) text[i][21] = '\0'; memset(flags, 0, sizeof flags);
++    for (uint32_t k = 0; k < TS_KEYS; ++k) pads[k] = (gm_pad){0u, 0u, 3u, 0u, now};
++    reads = 0u; rest_at = 0u;
++    return true;
++}
++static uint8_t note_of(uint32_t k) { /* pad k = 48 * side + 4 * column + row from the top */
++    tp_position p = {0u, 0u, 0u};
++    (void)tp_position_of(k, &p);
++    return (uint8_t)(24u * (3u - p.row) + 12u * p.side + p.column);
++}
++/* A press lifts the readings of the pads around it: not a touch while a neighbor has risen more than twice as far. */
++static bool bleed(const ts_scan *s, uint32_t k, uint32_t v) {
++    tp_position a = {0u, 0u, 0u}, b = {0u, 0u, 0u};
++    (void)tp_position_of(k, &a);
++    uint32_t rise = v > pads[k].rest ? v - pads[k].rest : 0u;
++    for (uint32_t q = 48u * a.side; q < 48u * a.side + 48u; ++q) {
++        if (q == k) continue;
++        (void)tp_position_of(q, &b);
++        if (b.row + 1u < a.row || b.row > a.row + 1u || b.column + 1u < a.column || b.column > a.column + 1u) continue;
++        uint32_t w = s->values[q];
++        if (w > pads[q].rest && w - pads[q].rest > 2u * rise) return true;
++    }
++    return false;
++}
++void gm_pads(const tc_controls *c, const tp_engine *e, const ts_scan *s, uint32_t now) {
++    if (!on || !s->valid || !s->frame) return;
++    if (!reads) { /* the resting levels: TBOSS's own (it has followed them), else this frame's */
++        for (uint32_t k = 0; k < TS_KEYS; ++k) {
++            uint32_t v = s->values[k];
++            pads[k].rest = e->rested ? e->rest[k] : (uint16_t)(v < TC_PAD_REST_CAP ? v : 0u);
++        }
++        reads = s->reads ? s->reads : 1u; rest_at = now;
++        return;
++    }
++    uint32_t n = s->reads - reads;
++    if (!n) return;
++    reads = s->reads;
++    uint32_t mask = 0u;
++    for (uint32_t j = 0; j < (n < TS_POSITIONS ? n : TS_POSITIONS); ++j) mask |= 1u << ((s->last + TS_POSITIONS - j) % TS_POSITIONS);
++    bool follow = now - rest_at >= TC_PAD_REST_MS;
++    if (follow) rest_at = now;
++    const tk_config base = tc_pad_config(c);
++    for (uint32_t k = 0; k < TS_KEYS; ++k) {
++        if (!((mask >> (k % TS_POSITIONS)) & 1u) && !follow) continue;
++        gm_pad *p = &pads[k];
++        uint32_t v = s->values[k];
++        if (v > 4095u) continue;
++        tk_config kc = tc_pad_raise(base, p->rest);
++        if (follow && p->state == 0u && v < kc.press) { /* a resting pad's level follows it: down in half a second, up in two */
++            uint32_t r = p->rest;
++            r = v < r ? r - (r - v + 31u) / 32u : r + (v - r + 127u) / 128u;
++            p->rest = (uint16_t)r;
++        }
++        if (!((mask >> (k % TS_POSITIONS)) & 1u)) continue;
++        if (v <= kc.release) {
++            if (p->state == 1u) send(0x90u, note_of(k), 1u); /* gone again before its second reading: a short touch */
++            if (p->state == 1u || p->state == 2u) send(0x80u, note_of(k), 0u);
++            p->state = 0u;
++            continue;
++        }
++        if (p->state == 0u && v >= kc.press && !bleed(s, k, v)) { p->state = 1u; p->peak = (uint16_t)v; continue; } /* one more reading for the velocity */
++        if (p->state == 1u) {
++            if (v > p->peak) p->peak = (uint16_t)v;
++            uint32_t top = c->pad_vel_full ? (kc.press - base.press) + 100u * (TC_PAD_VEL_FULL_MIN + c->pad_vel_full - 1u) : kc.full_scale;
++            uint8_t vel = span7(p->peak, kc.press, top > 4095u ? 4095u : top);
++            send(0x90u, note_of(k), vel ? vel : 1u);
++            p->state = 2u; p->sent = 0u; p->at = now;
++            continue;
++        }
++        if (p->state == 2u) {
++            uint8_t at = span7(v, kc.press + (kc.full_scale - kc.press) / 8u, kc.full_scale);
++            uint32_t d = at > p->sent ? (uint32_t)(at - p->sent) : (uint32_t)(p->sent - at);
++            if ((d >= 2u || (d && (!at || at == 127u))) && now - p->at >= 15u && q_in - q_out < GM_QUEUE / 2u) {
++                send(0xA0u, note_of(k), at); p->sent = at; p->at = now;
++            }
++        }
++    }
++}
++bool gm_in(const uint8_t p[4], uint32_t now) {
++    uint8_t cin = p[0] & 15u, status = p[1], num = p[2] & 127u, value = p[3] & 127u;
++    if (cin == 0xBu && status == 0xBFu && num == GM_CC_STATE) { /* HELLO */
++        if (on) { heard = true; heard_at = now; send(0xBFu, GM_CC_STATE, 1u); }
++        return true;
++    }
++    if (!on || cin < 0x8u || cin == 0xFu) return on && cin >= 0x8u && cin != 0xFu; /* SysEx and the clock go on to TBOSS */
++    heard = true; heard_at = now;
++    if (cin == 0x8u) value = 0u;
++    if (cin == 0x9u || cin == 0x8u) {
++        uint32_t ch = status & 15u;
++        if (ch == 0u && num < TS_KEYS) { dirty = dirty || color[num] != value; color[num] = value; }
++        else if (ch == 1u && num < 19u) { dirty = dirty || light[num] != value; light[num] = value; }
++        else if (ch >= 2u && ch < 6u && num < 21u) { text[ch - 2u][num] = value >= 32u ? (char)value : ' '; dirty = true; }
++    } else if (status == 0xBFu && num == GM_CC_MARK) { flags[value & 3u] = (value >> 2) & 1u; dirty = true; }
++    return true;
++}
+diff --git a/src/tb/genra.h b/src/tb/genra.h
+new file mode 100644
+index 0000000..8f0bfe1
+--- /dev/null
++++ b/src/tb/genra.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later - GENRA mode (2026-12-23, a fork of TBOSS 2.9.0 for GENRA CHOP in VCV Rack).
++ *
++ * Hold 5 and 12 for half a second: on, again: off. Off, the board is TBOSS, unchanged. On, the board is a plain
++ * controller and the computer (MAP-X) decides what it does and shows:
++ *   out  pads     channel 1, note 24 * row + column (row 0 at the bottom, columns 0..23 over both halves), with
++ *                 velocity, and polyphonic aftertouch
++ *        buttons  channel 2, note 0..42: 0..4 navigation, 5..18 the panel, 19..30 root, 31..42 mode buttons
++ *        state    channel 16, controller 119: 1 GENRA mode is on (when it goes on, and answering a HELLO), 0 it ends
++ *   in   (only while it is on; plain messages, no SysEx: some Windows MIDI drivers stand still over SysEx)
++ *        HELLO    channel 16, controller 119 (taken in both modes, answered only while on)
++ *        pads     channel 1, note as above, velocity: a color of the palette (Novation's indexes, as MAP-X's; 0 off)
++ *        buttons  channel 2, note 0..18 (navigation, the panel), velocity: its light
++ *        screen   channels 3..6: line 0..3, note 0..20 the column, velocity the character
++ *        marked   channel 16, controller 118: line 0..3, + 4: inverted
++ * Playing stops for the mode (every note ended first, as before an editor's reply) and goes on after it. */
++#ifndef TB_GENRA_H
++#define TB_GENRA_H
++#include <stdbool.h>
++#include <stdint.h>
++#include "controls.h"
++#include "scan.h"
++#define GM_VERSION 1u
++#define GM_HOLD_MS 500u
++#define GM_WAIT_MS 5000u /* nothing from the computer this long: the screen says so */
++enum { GM_CC_MARK = 118, GM_CC_STATE };
++bool gm_on(void);
++/* A board button went down or up (controls.c, before TBOSS acts on it). True: it is GENRA mode's. */
++bool gm_button(tc_controls *c, tp_engine *e, uint32_t source, uint32_t index, uint32_t logical, bool pressed, uint32_t now);
++/* Every pass: 5 + 12 held long enough? True once when the mode has just changed. */
++bool gm_service(tc_controls *c, tp_engine *e, uint32_t now);
++/* The pads, every pass while on (from the scanner's readings). */
++void gm_pads(const tc_controls *c, const tp_engine *e, const ts_scan *s, uint32_t now);
++/* A packet from the computer (cable 0), before TBOSS sees it. True: it was GENRA mode's. */
++bool gm_in(const uint8_t packet[4], uint32_t now);
++/* The next USB-MIDI packet to send (false: none); gm_sent() once it is written. */
++bool gm_packet(uint8_t packet[4]);
++void gm_sent(void);
++void gm_forget(void); /* the computer went away: nothing waits for it */
++/* What the computer last sent (genra.c keeps it, genra_ui.c draws it). */
++typedef struct {
++    uint8_t color[TS_KEYS]; /* by note: the palette */
++    uint8_t light[19];     /* 0..4 navigation, 5..18 the panel */
++    char text[4][22];
++    uint8_t flags[4];
++    uint32_t heard_at;
++    bool heard, dirty;
++} gm_shown_state;
++extern gm_shown_state gm_shown;
++/* The screen and the lights while on. */
++void gm_draw(uint8_t brightness, uint32_t now);
++#endif
+diff --git a/src/tb/genra_ui.c b/src/tb/genra_ui.c
+new file mode 100644
+index 0000000..893da88
+--- /dev/null
++++ b/src/tb/genra_ui.c
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later - GENRA mode's screen and lights (genra.h). */
++#include "genra.h"
++#include "display.h"
++#include "leds.h"
++static gm_shown_state *const g = &gm_shown;
++static uint32_t pad_of(uint32_t note) { return 48u * ((note % 24u) / 12u) + 4u * (note % 12u) + (3u - note / 24u); }
++/* The palette (Novation's, as MAP-PUSH shows it on the Push: chop/src/mappush/NovationRgb.hpp in Genra-for-Vcv). */
++static const uint8_t palette[128][3] = {
++    {0,0,0}, {40,40,40}, {110,110,110}, {255,255,255}, {255,140,140}, {255,0,0}, {114,0,0}, {51,0,0},
++    {255,188,140}, {255,106,0}, {114,47,0}, {51,21,0}, {255,245,140}, {255,233,0}, {114,105,0}, {51,46,0},
++    {216,255,140}, {169,255,0}, {76,114,0}, {33,51,0}, {140,255,140}, {0,255,0}, {0,114,0}, {0,51,0},
++    {140,255,168}, {0,255,63}, {0,114,28}, {0,51,12}, {140,255,207}, {0,255,148}, {0,114,66}, {0,51,29},
++    {140,255,235}, {0,255,212}, {0,114,95}, {0,51,42}, {140,235,255}, {0,212,255}, {0,95,114}, {0,42,51},
++    {140,207,255}, {0,148,255}, {0,66,114}, {0,29,51}, {140,168,255}, {0,63,255}, {0,28,114}, {0,12,51},
++    {178,140,255}, {85,0,255}, {38,0,114}, {17,0,51}, {235,140,255}, {212,0,255}, {95,0,114}, {42,0,51},
++    {255,140,216}, {255,0,169}, {114,0,76}, {51,0,33}, {255,168,140}, {255,63,0}, {114,28,0}, {51,12,0},
++    {204,0,0}, {204,78,0}, {204,156,0}, {173,204,0}, {95,204,0}, {17,204,0}, {0,204,61}, {0,204,139},
++    {0,190,204}, {0,112,204}, {0,34,204}, {44,0,204}, {122,0,204}, {200,0,204}, {204,0,129}, {204,0,51},
++    {204,27,0}, {204,105,0}, {204,183,0}, {146,204,0}, {68,204,0}, {0,204,10}, {0,204,88}, {0,204,166},
++    {0,163,204}, {0,85,204}, {0,6,204}, {71,0,204}, {149,0,204}, {204,0,180}, {204,0,102}, {204,0,23},
++    {255,170,0}, {204,132,0}, {197,204,0}, {119,204,0}, {40,204,0}, {0,204,37}, {0,204,115}, {0,204,193},
++    {0,136,204}, {0,57,204}, {20,0,204}, {98,0,204}, {176,0,204}, {204,0,153}, {204,0,74}, {204,3,0},
++    {204,81,0}, {204,159,0}, {170,204,0}, {91,204,0}, {13,204,0}, {0,204,64}, {0,204,142}, {0,187,204},
++    {0,108,204}, {0,30,204}, {47,0,204}, {125,0,204}, {204,0,204}, {89,59,0}, {204,0,47}, {204,30,0},
++};
++/* The brightest a color gets, by Settings > Lights > Brightness: TBOSS's own levels (ui_lights.c). */
++static const uint8_t level[8] = {4, 8, 14, 22, 32, 44, 58, 74};
++/* The 96 lights together never draw more than TBOSS's own brightest screen (USB gives 500 mA). */
++#define GM_SUM_MAX (96u * 110u)
++static void pad_lights(uint32_t max, bool dark) {
++    uint32_t sum = 0u, part = 256u;
++    for (uint32_t n = 0; !dark && n < TS_KEYS; ++n) for (uint32_t k = 0; k < 3u; ++k) sum += palette[g->color[n]][k] * max / 255u;
++    if (sum > GM_SUM_MAX) part = GM_SUM_MAX * 256u / sum;
++    for (uint32_t n = 0; n < TS_KEYS; ++n) {
++        uint8_t v[3] = {0u, 0u, 0u};
++        for (uint32_t k = 0; !dark && k < 3u; ++k) {
++            uint32_t c = palette[g->color[n]][k];
++            /* the dark halves of the palette darker still: the eye sees LEDs brighter than a screen */
++            v[k] = (uint8_t)((c * (c + 64u) / 319u * max / 255u) * part / 256u);
++            if (c && !v[k]) v[k] = 1u;
++        }
++        tl_set_pad(pad_of(n), (tl_rgb){v[0], v[1], v[2]});
++    }
++}
++void gm_draw(uint8_t brightness, uint32_t now) {
++    /* the panel's buttons F0..F13 and the navigation buttons on the LED driver (docs/hardware.md) */
++    static const uint8_t channel[19] = {8, 15, 16, 17, 18, 7, 1, 13, 12, 2, 0, 14, 3, 4, 5, 6, 9, 10, 11};
++    static bool drawn_waiting;
++    bool waiting = !g->heard || now - g->heard_at >= GM_WAIT_MS;
++    if (waiting != drawn_waiting) { drawn_waiting = waiting; g->dirty = true; }
++    if (g->dirty) {
++        g->dirty = false;
++        td_clear();
++        if (waiting) {
++            (void)td_text(34u, 4u, "GENRA", 2u);
++            (void)td_text(1u, 28u, "WAITING FOR MAP-X", 1u);
++            (void)td_text(1u, 52u, "HOLD 5 + 12: TBOSS", 1u);
++        } else for (uint32_t i = 0; i < 4u; ++i) {
++            (void)td_text(1u, 4u + 16u * i, g->text[i], 1u);
++            if (g->flags[i]) td_invert(0u, 1u + 16u * i, TD_WIDTH - 1u, 13u + 16u * i);
++        }
++        pad_lights(level[brightness % 8u], waiting);
++        for (uint32_t b = 0; b < 19u; ++b) {
++            uint32_t v = waiting ? 12u : g->light[b];
++            tl_set_button(channel[b], (uint16_t)(v * v * 4095u / (127u * 127u)));
++        }
++    }
++    td_service();
++    tl_service();
++}
+diff --git a/src/tb/main.c b/src/tb/main.c
+index 0337ae4..8982fd6 100644
+--- a/src/tb/main.c
++++ b/src/tb/main.c
+@@ -25,6 +25,7 @@
+ #include "sequence.h"
+ #include "jack.h"
+ #include "clock.h"
++#include "genra.h"
+ volatile tb_diagnostic tb_status __attribute__((section(".diagnostic")));
+ volatile tb_save_timing tb_save_time __attribute__((section(".savetime"))); /* 2.4.5 (TBR-007) */
+ volatile ts_abi ts_status __attribute__((section(".scanabi")));
+@@ -37,7 +38,7 @@ typedef struct { uint32_t token, count; bool success; } tx_receipt;
+ static volatile tx_receipt receipts[8];
+ static volatile uint32_t head, tail, wire_token;
+ static volatile bool lost;
+-enum { TX_IDLE, TX_DRAIN, TX_SEND, TX_LINGER, TX_HOLD, TX_INLINE };
++enum { TX_IDLE, TX_DRAIN, TX_SEND, TX_LINGER, TX_HOLD, TX_INLINE, TX_GENRA_DRAIN, TX_GENRA };
+ /* TX_*; receipts are ignored while sending. TX_HOLD: an inline reply waits for the engine's last packet
+  * (its receipt still counts); TX_INLINE: it streams, the engine's writes wait. */
+ static volatile uint32_t transfer;
+@@ -145,7 +146,7 @@ void tb_usb_event_queued(dcd_event_t const *event) {
+      * ended the session every second). The engine never sends 0 bytes; tb_midi_tx_result skips it alike. */
+     if (event->event_id == DCD_EVENT_XFER_COMPLETE && event->xfer_complete.ep_addr == 0x81u &&
+         !(event->xfer_complete.len == 0u && event->xfer_complete.result == XFER_RESULT_SUCCESS) &&
+-        transfer != TX_SEND && transfer != TX_LINGER && transfer != TX_INLINE) {
++        transfer != TX_SEND && transfer != TX_LINGER && transfer != TX_INLINE && transfer != TX_GENRA) {
+         uint32_t next = (head + 1u) & 7u;
+         if (next == tail) lost = true;
+         else {
+@@ -169,7 +170,7 @@ void tud_event_hook_cb(uint8_t port, uint32_t event, bool isr) {
+ void tb_midi_tx_result(uint8_t itf, uint32_t count, bool success) {
+     observe_loss();
+     if (!count && success) return; /* 2.3.3: a zero-length packet (tb_usb_event_queued) */
+-    if (transfer == TX_SEND || transfer == TX_LINGER || transfer == TX_INLINE) return; /* SysEx stream: no engine receipts */
++    if (transfer == TX_SEND || transfer == TX_LINGER || transfer == TX_INLINE || transfer == TX_GENRA) return; /* SysEx stream: no engine receipts */
+     uint32_t mask = __get_PRIMASK(); __disable_irq();
+     if (tail == head) tp_complete(&keyboard, 0u, count, false, tb_millis());
+     else {
+@@ -284,6 +285,53 @@ static void sysex_output(uint32_t now) {
+         __set_PRIMASK(mask);
+     }
+ }
++/* GENRA mode (genra.h): the engine drains (as before an editor's reply), then the board's own notes, buttons and HELLO's
++ * answers go out through the FIFO, without receipts; at the end the endpoint empties before the engine writes again. */
++static uint32_t genra_len, genra_pos;
++static bool genra_loop(uint32_t now) {
++    static bool was;
++    (void)gm_service(&tc_state, &keyboard, now);
++    if (gm_on() && !was) {
++        if (transfer == TX_IDLE) {
++            uint32_t mask = __get_PRIMASK(); __disable_irq();
++            tp_disable(&keyboard);
++            __set_PRIMASK(mask);
++            transfer = TX_GENRA_DRAIN; was = true; genra_len = genra_pos = 0u;
++        } /* else a reply first */
++    }
++    if (transfer == TX_GENRA_DRAIN) {
++        if (tud_mounted() && !tud_suspended() && (keyboard.state == TK_ACTIVE || keyboard.state == TK_DRAINING || keyboard.pending_id ||
++            head != tail || usbd_edpt_busy(0u, 0x81u))) { midi_read(now); return true; }
++        transfer = TX_GENRA;
++    }
++    if (transfer != TX_GENRA) return false;
++    if (tx_lost || !tud_mounted()) { tx_lost = false; gm_forget(); genra_len = genra_pos = 0u; }
++    gm_pads(&tc_state, &keyboard, &scanner, now);
++    midi_read(now);
++    if (tm.sysex_ready && genra_pos == genra_len) {
++        genra_len = sx_inline(tm.sysex, tm.sysex_len) ? sx_handle(tm.sysex, tm.sysex_len, &tc_state, &keyboard, now) : 0u;
++        genra_pos = 0u; tx_cable = tm.sysex_cable;
++        tm_sysex_consumed();
++    }
++    if (tud_suspended()) return true;
++    uint8_t packet[4];
++    while (genra_pos < genra_len) {
++        uint32_t left = genra_len - genra_pos, take = left < 3u ? left : 3u;
++        packet[0] = (uint8_t)((uint32_t)tx_cable << 4 | (left <= 3u ? 4u + take : 4u));
++        packet[1] = packet[2] = packet[3] = 0u;
++        for (uint32_t i = 0; i < take; ++i) packet[1u + i] = sx_out[genra_pos + i];
++        if (!tud_midi_packet_write(packet)) return true;
++        genra_pos += take;
++    }
++    while (gm_packet(packet)) { if (!tud_midi_packet_write(packet)) return true; gm_sent(); }
++    if (!gm_on() && !usbd_edpt_busy(0u, 0x81u)) { /* over: TBOSS again */
++        uint32_t mask = __get_PRIMASK(); __disable_irq();
++        tail = head; wire_token = 0u; transfer = TX_IDLE; was = false;
++        __set_PRIMASK(mask);
++        ui_redraw();
++    }
++    return true;
++}
+ static void recover_bus(uint32_t now) {
+     /* A latched I2C fault used to end touch input until reboot (review finding 1).
+      * Recover after 30 ms latched (three polls), at most once a second; debounce re-baselines. 2.4.2 (review
+@@ -412,7 +460,7 @@ __attribute__((noreturn)) void usb_main(void) {
+          * not ready (or, 2.8.2, nobody reads it: usb_route), so the editor's second of quiet after a write is as
+          * before. */
+         if (keyboard.state == TK_IDLE) {
+-            if (fresh && (transfer == TX_IDLE || (serial_session && transfer == TX_LINGER))) (void)tc_arm(&keyboard, &scanner, now, ready);
++            if (fresh && !gm_on() && (transfer == TX_IDLE || (serial_session && transfer == TX_LINGER))) (void)tc_arm(&keyboard, &scanner, now, ready);
+         }
+         else (void)tc_frame(&keyboard, &scanner, now);
+         tc_run(&keyboard, now, ready, write_packet);
+@@ -437,7 +485,7 @@ __attribute__((noreturn)) void usb_main(void) {
+         uint32_t requests_end = DWT->CYCCNT;
+         bool wrote = st_service(&tc_state, now);
+         save_timing(requests_end - settings_at, DWT->CYCCNT - requests_end, wrote);
+-        midi_input(now);
++        if (!genra_loop(now)) midi_input(now);
+         tc_program_in(&tc_state); /* 1.7.0: a Program Change on Program in's channel loads a preset (next pass) */
+         tc_cc_in(&tc_state, &keyboard, now); /* 2.1.0: the MIDI map */
+         tc_usb_watch(&tc_state, usb_ready, usb_ready && usbd_edpt_busy(0u, 0x81u), now); /* 2.3.2 */
+diff --git a/src/tb/midi_in.c b/src/tb/midi_in.c
+index eac3a35..9a450e3 100644
+--- a/src/tb/midi_in.c
++++ b/src/tb/midi_in.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later - USB-MIDI 1.0 event packets (USB Device Class
+  * Definition for MIDI Devices 1.0, table 4-1): byte 0 = cable << 4 | code index. */
+ #include "midi_in.h"
++#include "genra.h"
+ #include <string.h>
+ tm_state tm;
+ void tm_reset(void) { memset(&tm, 0, sizeof tm); }
+@@ -190,6 +191,7 @@ void tm_packet(const uint8_t p[4], uint32_t now) {
+         else if (cin == 0x6u || cin == 0x7u) sysex_bytes(&p[1], cin - 4u, true, cable, now);
+         return;
+     }
++    if (gm_in(p, now)) return; /* GENRA mode (genra.h) */
+     switch (p[0] & 15u) {
+     case 0x4: sysex_bytes(&p[1], 3, false, 0u, now); break;      /* SysEx start/continue */
+     case 0x5:                                                /* SysEx end (1) or 1-byte common */
+diff --git a/src/tb/ui.c b/src/tb/ui.c
+index a33bf08..013192e 100644
+--- a/src/tb/ui.c
++++ b/src/tb/ui.c
+@@ -19,6 +19,7 @@
+  * The screens' files: ui.c (what they share, the last action's message), ui_play.c, ui_menu.c,
+  * ui_steps.c, ui_tests.c, ui_names.c (every name shown), ui_text.c (building a line of text, each setting's
+  * value names) and ui_lights.c (the pads' and buttons' lights); ui_internal.h joins them. */
++#include "genra.h"
+ #include "ui_internal.h"
+ static ui_view shown;
+ static bool forced = true;
+@@ -304,7 +305,9 @@ static uint32_t find_key_view(void) {
+     for (uint32_t i = 0; i < n; ++i) packed |= (uint32_t)keys[i] << (8u + 8u * i);
+     return packed;
+ }
++void ui_redraw(void) { forced = true; }
+ void ui_service(tc_controls *c, const tp_engine *e, const ts_scan *s, bool usb, uint32_t now) {
++    if (gm_on()) { c->touched_at = now; gm_draw(c->brightness, now); return; } /* GENRA mode */
+     ui_view v;
+     memset(&v, 0, sizeof v); /* padding too: the redraw test compares bytes */
+     v.sequence = c->event_sequence; v.changes = c->changes; v.action = c->last_action;
+diff --git a/src/tb/ui.h b/src/tb/ui.h
+index 2041d1f..d4df330 100644
+--- a/src/tb/ui.h
++++ b/src/tb/ui.h
+@@ -5,6 +5,7 @@
+ bool ui_init(void);
+ /* 2.3 review: the screen set up and the compaction warning sent to it (st_load's erase follows; ui_init clears it). */
+ void ui_saving_settings(void);
++void ui_redraw(void); /* everything drawn again (after GENRA mode) */
+ /* Every main-loop pass: redraw if anything visible changed, then let the display
+  * and LED drivers send at most one page / one frame. s: the pad scanner (pad test page). */
+ void ui_service(tc_controls *c, const tp_engine *e, const ts_scan *s, bool usb_ready, uint32_t now);
+diff --git a/tests/tb/sources.json b/tests/tb/sources.json
+index 215b420..9fa4080 100644
+--- a/tests/tb/sources.json
++++ b/tests/tb/sources.json
+@@ -22,7 +22,8 @@
+     "src/tb/crc.c",
+     "src/tb/lanes.c",
+     "src/tb/ui_text.c",
+-    "src/tb/ui_names.c"
++    "src/tb/ui_names.c",
++    "src/tb/genra.c"
+   ],
+   "ui": [
+     "src/tb/ui.c",
+@@ -30,6 +31,7 @@
+     "src/tb/ui_menu.c",
+     "src/tb/ui_steps.c",
+     "src/tb/ui_tests.c",
+-    "src/tb/ui_lights.c"
++    "src/tb/ui_lights.c",
++    "src/tb/genra_ui.c"
+   ]
+ }
+diff --git a/tests/tb/test_main.c b/tests/tb/test_main.c
+index e31b6ee..928bb91 100644
+--- a/tests/tb/test_main.c
++++ b/tests/tb/test_main.c
+@@ -79,6 +79,7 @@ uint32_t jh_levels(void) { return 0u; }
+ bool ui_init(void) { return true; }
+ void ui_saving_settings(void) { warnings++; booting = true; }
+ void td_wait(void) {}
++void ui_redraw(void) {}
+ static const tp_engine *engine; /* main.c's, for its error count (2.3.3) */
+ /* 2.4.3 (TBR-015): the engine's state when main.c's masked pass begins (its first masked call here is tud_mounted)
+  * and when interrupts come on again after it; a session that had ended and is fresh (TK_IDLE) at the pass's end was
+@@ -98,8 +99,14 @@ void ui_service(tc_controls *c, const tp_engine *e, const ts_scan *s, bool usb_r
+     engine = e;
+ }
+ static uint32_t micros_now;
+-static void select_position(uint8_t p) { (void)p; }
+-static bool sample(uint8_t bank, uint32_t timeout, uint16_t *value) { (void)bank; (void)timeout; *value = 0u; return true; }
++/* GENRA mode (the suite genra, -DTB_GENRA_MAIN=1): pads that can be pressed, 5 and 12 on the touch bus */
++#ifndef TB_GENRA_MAIN
++#define TB_GENRA_MAIN 0
++#endif
++static uint16_t pad_value[96];
++static uint8_t position_now, mode_bits;
++static void select_position(uint8_t p) { position_now = p; }
++static bool sample(uint8_t bank, uint32_t timeout, uint16_t *value) { (void)timeout; *value = pad_value[16u * bank + position_now]; return true; }
+ static bool settle(uint32_t wait_us) { micros_now += wait_us; return true; }
+ static uint32_t micros(void) { return micros_now += 7u; }
+ bool ts_hardware_init(void) { return true; }
+@@ -120,6 +127,7 @@ struct bi_reply tc_i2c_read(void *context, uint8_t address, uint8_t reg, uint32_
+     if (!buttons) return r;
+     if (((tc_bus *)context)->latched) { r.status = BI_BLOCKED; return r; } /* i2c.c refuses every read while latched */
+     r.status = BI_OK; r.count = 2u; r.data[1] = (uint8_t)(address == 0x38u && u3_down ? 0x10u : 0u); /* bit 12: U3 */
++    if (address == 0x38u) r.data[0] = mode_bits;
+     return r;
+ }
+ /* ---- the USB stack at full speed: one transfer of up to 16 packets (64 bytes) per 1 ms frame;
+@@ -233,6 +241,9 @@ static uint32_t heard_classes(void) {
+     return set;
+ }
+ static void computer(const uint8_t p[4]) {
++#if TB_GENRA_MAIN
++    extern void genra_heard(const uint8_t *packet); genra_heard(p);
++#endif
+     uint32_t cin = p[0] & 15u, ch = p[1] & 15u;
+     if (cin < 4u || cin > 7u) assert(!in_reply); /* nothing inside a SysEx reply (1.9.4) */
+     if (cin == 0x9u && p[3]) {
+@@ -449,6 +460,69 @@ static uint32_t jack_sounding(void) {
+     return n;
+ }
+ static void next(void) { phase++; at = ms; }
++#if TB_GENRA_MAIN
++#include "../../src/tb/genra.h"
++static uint32_t touches; static uint8_t last_at, gm_state; static uint32_t states;
++void genra_heard(const uint8_t *p);
++void genra_heard(const uint8_t *p) {
++    if ((p[0] & 15u) == 0xAu) { touches++; last_at = p[3]; }
++    if ((p[0] & 15u) == 0xBu && p[1] == 0xBFu && p[2] == GM_CC_STATE) { states++; gm_state = p[3]; }
++}
++static void tell(uint8_t status, uint8_t a, uint8_t b) {
++    uint8_t *q = inq[in_w++ % 512u]; q[0] = status >> 4; q[1] = status; q[2] = a; q[3] = b;
++}
++static void genra_pass(void) {
++    static uint8_t scale_before; static uint32_t ons_at, s_at;
++    if (ms >= 60000u) { printf("DBG stuck in phase %u\n", (unsigned)phase); assert(!"stuck"); }
++    switch (phase) {
++    case 0: /* TBOSS plays a progression; HELLO is swallowed, not answered */
++        if (ms < 300u || ts_status.engine_state != TK_ACTIVE) break;
++        buttons = true;
++        sq_clear(&sq, SQ_UNIT_BEAT, 0u);
++        for (uint32_t i = 0; i < 4u; ++i) (void)sq_tap(&sq, (uint8_t)(3u + 4u * i), 100, 0u, (tc_chord){0, 0, 0});
++        tc_state.transport = true; scale_before = tc_state.scale; next(); break;
++    case 1: if (ms - at < 700u) break; assert(heard()); tell(0xBFu, GM_CC_STATE, 1u); next(); break;
++    case 2: if (ms - at < 50u) break; assert(!states && heard()); mode_bits = 1u << 3; next(); break; /* 5 held (the scale changes) .. */
++    case 3: if (ms - at < 100u) break; assert(tc_state.scale != scale_before); mode_bits = 1u << 3 | 1u << 1; next(); break; /* .. and 12 */
++    case 4: /* on: every note ended, the scale put back, the computer told */
++        if (!states) break;
++        assert(ms - at > 450u && ms - at < 700u && gm_on() && !heard() && gm_state == 1u && tc_state.scale == scale_before);
++        mode_bits = 0u; next(); break;
++    case 5: /* pads: bottom left = 0, top right = 95; velocity, pressure, bleed silent */
++        if (ms - at < 300u) break;
++        ons_at = ons; pad_value[3] = 1500u; pad_value[2] = 400u; pad_value[48 + 44] = 3000u; next(); break;
++    case 6:
++        if (ms - at < 60u) break;
++        assert(ons - ons_at == 2u && sounding[0][0] && sounding[0][95] && !sounding[0][24]);
++        pad_value[3] = 3500u; next(); break;
++    case 7: if (ms - at < 60u) break; assert(touches && last_at == 127u); pad_value[3] = 0u; pad_value[2] = 0u; pad_value[48 + 44] = 0u; next(); break;
++    case 8:
++        if (ms - at < 60u) break;
++        assert(!heard());
++        s_at = states; tell(0xBFu, GM_CC_STATE, 1u);
++        for (uint32_t i = 0; i < 5u; ++i) tell(0x93u, (uint8_t)i, (uint8_t)"AMEN!"[i]);
++        for (uint32_t i = 0; i < 96u; ++i) tell(0x90u, (uint8_t)i, (uint8_t)(i + 1u));
++        tell(0x91u, 18u, 127u); tell(0xBFu, GM_CC_MARK, 5u);
++        next(); break;
++    case 9: /* taken; a button: channel 2, U3 = 42 */
++        if (ms - at < 60u) break;
++        assert(states == s_at + 1u && !memcmp(gm_shown.text[1], "AMEN!  ", 7u) && gm_shown.color[0] == 1u && gm_shown.color[95] == 96u && gm_shown.light[18] == 127u && gm_shown.flags[1] == 1u);
++        u3_down = true; next(); break;
++    case 10: if (ms - at < 60u) break; assert(sounding[1][42]); u3_down = false; next(); break;
++    case 11: if (ms - at < 60u) break; assert(!heard()); mounted = false; next(); break; /* the cable out and in */
++    case 12: if (ms - at < 400u) break; host_forgets(); mounted = true; tud_mount_cb(); s_at = states; next(); break;
++    case 13: if (ms - at < 300u) break; tell(0xBFu, GM_CC_STATE, 1u); next(); break;
++    case 14: if (ms - at < 60u) break; assert(gm_on() && states == s_at + 1u); pad_value[0] = 2500u; next(); break;
++    case 15: if (ms - at < 60u) break; assert(sounding[0][72]); pad_value[0] = 0u; mode_bits = 1u << 3 | 1u << 1; next(); break;
++    case 16: /* an editor's request that only reads is answered here too; then off: TBOSS again */
++        if (ms - at < 60u) break;
++        mark = replies; { static const uint8_t st[1] = {SX_STATE}; request(st, 1); } next(); break;
++    case 17: if (gm_on() || gm_state) break; assert(replies == mark + 1u && !bad_replies); mode_bits = 0u; next(); break;
++    case 18: if (ms - at < 2500u || !heard()) break; assert(ts_status.engine_state == TK_ACTIVE); longjmp(finished, 1);
++    default: assert(0);
++    }
++}
++#endif
+ void tb_snapshot(void) {
+     us += 1000u;
+     for (uint32_t i = 0; i < 3u; ++i) { uint8_t b; if (sm_pop(&sm_out, &b)) { jack_bytes++; jack_byte(b); } } /* 2.3.3: the TRS jack, ~3 bytes a ms */
+@@ -457,6 +531,9 @@ void tb_snapshot(void) {
+      * pause's drain ends before the reply (pause_expected checks that) */
+     if (quiet_next && !tm.sysex_ready) { quiet = true; quiet_next = false; }
+     if (fuzzing) { fuzz_pass(); return; }
++#if TB_GENRA_MAIN
++    genra_pass(); return;
++#endif
+     assert(ms < 90000u); /* every phase ends long before */
+     switch (phase) {
+     case 0: /* started, playing: a progression of a beat per chord (C G Am F) */
+@@ -732,6 +809,11 @@ int main(void) {
+                (unsigned)zlps, (unsigned)fz_late, (unsigned)ons);
+         return 0;
+     }
++#if TB_GENRA_MAIN
++    if (!setjmp(finished)) usb_main();
++    printf("PASS: GENRA mode: HELLO silent while TBOSS plays, 5 + 12 on (every note ended, the scale put back), pads with velocity and pressure, bleed silent, colors, text, lights and buttons, the cable out and in, off: TBOSS plays on\n");
++    return 0;
++#endif
+     { /* 2.4.7 (TBR-008): a log past half full (one favorite written over and over), so this start compacts */
+         static tc_controls c; static tp_engine e;
+         tc_init(&c); (void)st_load(&c);

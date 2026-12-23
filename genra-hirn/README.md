@@ -2,16 +2,16 @@
 
 **HIRN** sits right of GENRA CHOP and learns from your decisions only - no sound analysis, no MIDI files fed in. It learns
 from the modules that are in the patch; one that is missing teaches it nothing. LOOP, KIT, BREAK and the kept patterns need
-GENRA CHOP 2.42.0 or later.
+GENRA CHOP 2.42.0 or later, the kinds of the tracks and the kind HIRN 2.43.0.
 
 **What it learns, per style**
 - **GENRA CHOP:** the style, BPM and sample folder you keep for 8 s or more (longer: a bit more; staying counts again every
   90 s). LOCK is good, NEW ALL "not quite". A pattern you lock (the L of a track, LOCK) or LIKE is remembered: the drums on
-  their own, the bassline, melody, pads and chords together.
+  their own, the bassline, melody, pads and chords together; the chop pattern too. The kind each track is set to counts as well.
 - **KISTE:** songs that play on for 8 s, KEEP and a loop put on a PAD are good; on after a moment is "not quite". Also their
   genre and their tempo against the project's: 170 at 85 is double time, not a mistake.
 - **SCHLAG:** the samples you keep on each track. RND ALL kept for 15 s is good, UNDO after it "not quite".
-- **BREAK:** the loops you keep and their tempo against the project's.
+- **BREAK:** the loops you keep and their tempo against the project's, /2 and x2 pressed by hand too.
 
 **SUGGEST** does what is lit under SUGGEST WHAT:
 - **STYLE:** the next style, with the tempo you like in it.

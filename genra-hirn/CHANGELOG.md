@@ -1,5 +1,12 @@
 # GENRA Hirn – Changelog
 
+## 2.2.0 (23 Dec 2026, test build, no release)
+
+- **BREAK gets double-time loops too:** 170 at 85 counts from the start; HIRN learns from your /2 and x2 (after 8 s) and sets
+  WARP and /2 with its suggestion. BREAK reads 170 as 85, so /2 comes by itself only when the file's or folder's name has the tempo.
+- **Learns the kind of every track per style** (STYLE, FOLLOW, ARP, the chop pattern ...) and suggests it with PATT; UNDO brings it back.
+- **Feeds the new kind HIRN** of GENRA CHOP 2.43.0 on all five tracks with the patterns you kept, the chops' too.
+
 ## 2.1.0 (22 Dec 2026, test build, no release)
 
 - **Draft 3:** the switches are STYLE, PATT, LOOP, KIT, BREAK; BPM and FOLDER went (STYLE brings the tempo you like in it).
