@@ -38,10 +38,10 @@ index f33e7b4..37248b1 100644
      c->last_pressed=pressed ? 1u : 0u;
 diff --git a/src/tb/genra.c b/src/tb/genra.c
 new file mode 100644
-index 0000000..4fe3531
+index 0000000..73b778d
 --- /dev/null
 +++ b/src/tb/genra.c
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,164 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later - GENRA mode (genra.h). */
 +#include "genra.h"
 +#include "engine.h"
@@ -52,7 +52,7 @@ index 0000000..4fe3531
 +static uint8_t queue[GM_QUEUE][4];
 +static uint32_t q_in, q_out;
 +/* ---- the buttons ---- */
-+static bool down5, down12, have_layout;
++static bool down5, down_c, have_layout;
 +static uint32_t both_at;
 +static uint64_t told; /* the buttons whose press was sent */
 +static tp_layout layout_before;
@@ -84,28 +84,30 @@ index 0000000..4fe3531
 +void gm_forget(void) { q_out = q_in; heard = false; dirty = true; }
 +
 +bool gm_button(tc_controls *c, tp_engine *e, uint32_t source, uint32_t index, uint32_t logical, bool pressed, uint32_t now) {
-+    bool five = source == TC_SCALE && index == 0u, twelve = source == TC_SCALE && index == 1u;
-+    bool other = five ? down12 : down5;
++    bool five = source == TC_SCALE && index == 0u, root = source == TC_ROOT && index == 0u; /* two buttons of different touch chips: one chip reports only one at a time */
++    bool other = five ? down_c : down5;
 +    (void)e;
-+    if ((five || twelve) && pressed && !other && !on) { layout_before = tc_layout(c); have_layout = true; } /* 5 or 12 alone changes the scale: put back */
++    if ((five || root) && pressed && !other && !on) { layout_before = tc_layout(c); have_layout = true; } /* alone they change the scale and the key: put back */
 +    if (five) down5 = pressed;
-+    if (twelve) down12 = pressed;
-+    if (five || twelve) { both_at = now; armed_done = false; }
++    if (root) down_c = pressed;
++    if (five || root) { both_at = now; armed_done = false; }
 +    if (on) {
 +        uint64_t bit = (uint64_t)1u << (logical & 63u);
 +        if (pressed || (told & bit)) send(pressed ? 0x91u : 0x81u, (uint8_t)logical, pressed ? 127u : 0u); /* one held since before the mode: no end */
 +        told = pressed ? told | bit : told & ~bit;
 +        return true;
 +    }
-+    return (five || twelve) && pressed && other; /* the second of the two does nothing in TBOSS */
++    /* the second of the two does nothing in TBOSS, but on the step screen 5 held + C tapped is pattern 1 of a song */
++    return (five || root) && pressed && other && c->ui != TC_UI_STEPS;
 +}
 +static uint8_t span7(uint32_t v, uint32_t lo, uint32_t hi) {
 +    if (v <= lo || hi <= lo) return 0u;
 +    return v >= hi ? 127u : (uint8_t)((v - lo) * 127u / (hi - lo));
 +}
 +bool gm_service(tc_controls *c, tp_engine *e, uint32_t now) {
-+    if (!down5 || !down12 || armed_done || now - both_at < GM_HOLD_MS) return false;
++    if (!down5 || !down_c || armed_done || now - both_at < GM_HOLD_MS) return false;
 +    armed_done = true;
++    c->pattern_held = false; c->song_picks = 0u; /* held for the mode, not for a song */
 +    if (!on && have_layout) (void)tc_set_layout(c, e, layout_before);
 +    on = !on; told = 0u;
 +    q_out = q_in; heard = false; send(0xBFu, GM_CC_STATE, on ? 1u : 0u); dirty = true;
@@ -206,13 +208,13 @@ index 0000000..4fe3531
 +}
 diff --git a/src/tb/genra.h b/src/tb/genra.h
 new file mode 100644
-index 0000000..8f0bfe1
+index 0000000..abb525e
 --- /dev/null
 +++ b/src/tb/genra.h
 @@ -0,0 +1,51 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later - GENRA mode (2026-12-23, a fork of TBOSS 2.9.0 for GENRA CHOP in VCV Rack).
 + *
-+ * Hold 5 and 12 for half a second: on, again: off. Off, the board is TBOSS, unchanged. On, the board is a plain
++ * Hold the root button C and 5 for half a second: on, again: off. Off, the board is TBOSS, unchanged. On, the board is a plain
 + * controller and the computer (MAP-X) decides what it does and shows:
 + *   out  pads     channel 1, note 24 * row + column (row 0 at the bottom, columns 0..23 over both halves), with
 + *                 velocity, and polyphonic aftertouch
@@ -238,7 +240,7 @@ index 0000000..8f0bfe1
 +bool gm_on(void);
 +/* A board button went down or up (controls.c, before TBOSS acts on it). True: it is GENRA mode's. */
 +bool gm_button(tc_controls *c, tp_engine *e, uint32_t source, uint32_t index, uint32_t logical, bool pressed, uint32_t now);
-+/* Every pass: 5 + 12 held long enough? True once when the mode has just changed. */
++/* Every pass: C + 5 held long enough? True once when the mode has just changed. */
 +bool gm_service(tc_controls *c, tp_engine *e, uint32_t now);
 +/* The pads, every pass while on (from the scanner's readings). */
 +void gm_pads(const tc_controls *c, const tp_engine *e, const ts_scan *s, uint32_t now);
@@ -263,7 +265,7 @@ index 0000000..8f0bfe1
 +#endif
 diff --git a/src/tb/genra_ui.c b/src/tb/genra_ui.c
 new file mode 100644
-index 0000000..893da88
+index 0000000..9262adb
 --- /dev/null
 +++ b/src/tb/genra_ui.c
 @@ -0,0 +1,70 @@
@@ -323,7 +325,7 @@ index 0000000..893da88
 +        if (waiting) {
 +            (void)td_text(34u, 4u, "GENRA", 2u);
 +            (void)td_text(1u, 28u, "WAITING FOR MAP-X", 1u);
-+            (void)td_text(1u, 52u, "HOLD 5 + 12: TBOSS", 1u);
++            (void)td_text(1u, 52u, "HOLD C + 5: TBOSS", 1u);
 +        } else for (uint32_t i = 0; i < 4u; ++i) {
 +            (void)td_text(1u, 4u + 16u * i, g->text[i], 1u);
 +            if (g->flags[i]) td_invert(0u, 1u + 16u * i, TD_WIDTH - 1u, 13u + 16u * i);
@@ -469,7 +471,7 @@ index eac3a35..9a450e3 100644
      case 0x4: sysex_bytes(&p[1], 3, false, 0u, now); break;      /* SysEx start/continue */
      case 0x5:                                                /* SysEx end (1) or 1-byte common */
 diff --git a/src/tb/ui.c b/src/tb/ui.c
-index a33bf08..013192e 100644
+index a33bf08..7fa515c 100644
 --- a/src/tb/ui.c
 +++ b/src/tb/ui.c
 @@ -19,6 +19,7 @@
@@ -480,6 +482,15 @@ index a33bf08..013192e 100644
  #include "ui_internal.h"
  static ui_view shown;
  static bool forced = true;
+@@ -279,7 +280,7 @@ bool ui_init(void) {
+     bool display = td_init();
+     (void)tl_init();
+     td_text(0, 0, "TBOSS", 2);
+-    td_text(0, 24, "VERSION " TB_VERSION_LABEL, 1);
++    td_text(0, 24, "VERSION " TB_VERSION_LABEL " GENRA", 1);
+     td_text(0, 40, "STARTING...", 1);
+     return display;
+ }
 @@ -304,7 +305,9 @@ static uint32_t find_key_view(void) {
      for (uint32_t i = 0; i < n; ++i) packed |= (uint32_t)keys[i] << (8u + 8u * i);
      return packed;
@@ -502,6 +513,19 @@ index 2041d1f..d4df330 100644
  /* Every main-loop pass: redraw if anything visible changed, then let the display
   * and LED drivers send at most one page / one frame. s: the pad scanner (pad test page). */
  void ui_service(tc_controls *c, const tp_engine *e, const ts_scan *s, bool usb_ready, uint32_t now);
+diff --git a/src/tb/ui_text.c b/src/tb/ui_text.c
+index d69e949..46e6d2f 100644
+--- a/src/tb/ui_text.c
++++ b/src/tb/ui_text.c
+@@ -151,7 +151,7 @@ void ui_value_name(uint8_t item, uint8_t v) {
+         else if (tc_preset_names[v % TC_PRESETS][0]) { ui_put(" "); ui_put(tc_preset_names[v % TC_PRESETS]); } /* 1.9.3 */
+         break;
+     case TC_MENU_BRIGHTNESS: ui_number(v + 1u); break;
+-    case TC_MENU_VERSION: ui_put(TB_VERSION_LABEL); break;
++    case TC_MENU_VERSION: ui_put(TB_VERSION_LABEL " GENRA"); break;
+     case TC_MENU_ARROWS: ui_put(ui_arrow_names[v % TC_ARROWS_MODES]); break;
+     case TC_MENU_MELODY_VEL: ui_put(ui_vel_names[v % TC_VEL_MODES]); break;
+     case TC_MENU_PEDAL_TARGET: ui_put(ui_targets[v % TC_PEDAL_TARGETS]); break;
 diff --git a/tests/tb/sources.json b/tests/tb/sources.json
 index 215b420..9fa4080 100644
 --- a/tests/tb/sources.json
@@ -526,7 +550,7 @@ index 215b420..9fa4080 100644
    ]
  }
 diff --git a/tests/tb/test_main.c b/tests/tb/test_main.c
-index e31b6ee..928bb91 100644
+index e31b6ee..219dc18 100644
 --- a/tests/tb/test_main.c
 +++ b/tests/tb/test_main.c
 @@ -79,6 +79,7 @@ uint32_t jh_levels(void) { return 0u; }
@@ -543,26 +567,28 @@ index e31b6ee..928bb91 100644
  static uint32_t micros_now;
 -static void select_position(uint8_t p) { (void)p; }
 -static bool sample(uint8_t bank, uint32_t timeout, uint16_t *value) { (void)bank; (void)timeout; *value = 0u; return true; }
-+/* GENRA mode (the suite genra, -DTB_GENRA_MAIN=1): pads that can be pressed, 5 and 12 on the touch bus */
++/* GENRA mode (the suite genra, -DTB_GENRA_MAIN=1): pads that can be pressed, 5 and C on the touch bus */
 +#ifndef TB_GENRA_MAIN
 +#define TB_GENRA_MAIN 0
 +#endif
 +static uint16_t pad_value[96];
-+static uint8_t position_now, mode_bits;
++static uint8_t position_now, mode_bits, root_bits;
 +static void select_position(uint8_t p) { position_now = p; }
 +static bool sample(uint8_t bank, uint32_t timeout, uint16_t *value) { (void)timeout; *value = pad_value[16u * bank + position_now]; return true; }
  static bool settle(uint32_t wait_us) { micros_now += wait_us; return true; }
  static uint32_t micros(void) { return micros_now += 7u; }
  bool ts_hardware_init(void) { return true; }
-@@ -120,6 +127,7 @@ struct bi_reply tc_i2c_read(void *context, uint8_t address, uint8_t reg, uint32_
+@@ -120,6 +127,9 @@ struct bi_reply tc_i2c_read(void *context, uint8_t address, uint8_t reg, uint32_
      if (!buttons) return r;
      if (((tc_bus *)context)->latched) { r.status = BI_BLOCKED; return r; } /* i2c.c refuses every read while latched */
      r.status = BI_OK; r.count = 2u; r.data[1] = (uint8_t)(address == 0x38u && u3_down ? 0x10u : 0u); /* bit 12: U3 */
-+    if (address == 0x38u) r.data[0] = mode_bits;
++    if (address == 0x38u) r.data[0] = mode_bits; /* as on the board: a chip reports one button at a time */
++    if (address == 0x39u) r.data[0] = root_bits;
++    assert(!(mode_bits & (mode_bits - 1u)) && !(root_bits & (root_bits - 1u)));
      return r;
  }
  /* ---- the USB stack at full speed: one transfer of up to 16 packets (64 bytes) per 1 ms frame;
-@@ -233,6 +241,9 @@ static uint32_t heard_classes(void) {
+@@ -233,6 +243,9 @@ static uint32_t heard_classes(void) {
      return set;
  }
  static void computer(const uint8_t p[4]) {
@@ -572,7 +598,7 @@ index e31b6ee..928bb91 100644
      uint32_t cin = p[0] & 15u, ch = p[1] & 15u;
      if (cin < 4u || cin > 7u) assert(!in_reply); /* nothing inside a SysEx reply (1.9.4) */
      if (cin == 0x9u && p[3]) {
-@@ -449,6 +460,69 @@ static uint32_t jack_sounding(void) {
+@@ -449,6 +462,69 @@ static uint32_t jack_sounding(void) {
      return n;
  }
  static void next(void) { phase++; at = ms; }
@@ -596,14 +622,14 @@ index e31b6ee..928bb91 100644
 +        buttons = true;
 +        sq_clear(&sq, SQ_UNIT_BEAT, 0u);
 +        for (uint32_t i = 0; i < 4u; ++i) (void)sq_tap(&sq, (uint8_t)(3u + 4u * i), 100, 0u, (tc_chord){0, 0, 0});
-+        tc_state.transport = true; scale_before = tc_state.scale; next(); break;
++        tc_state.transport = true; tc_state.tonic = 5u; scale_before = tc_state.scale; next(); break;
 +    case 1: if (ms - at < 700u) break; assert(heard()); tell(0xBFu, GM_CC_STATE, 1u); next(); break;
 +    case 2: if (ms - at < 50u) break; assert(!states && heard()); mode_bits = 1u << 3; next(); break; /* 5 held (the scale changes) .. */
-+    case 3: if (ms - at < 100u) break; assert(tc_state.scale != scale_before); mode_bits = 1u << 3 | 1u << 1; next(); break; /* .. and 12 */
++    case 3: if (ms - at < 100u) break; assert(tc_state.scale != scale_before); mode_bits = 1u << 3; root_bits = 1u << 3; next(); break; /* .. and C */
 +    case 4: /* on: every note ended, the scale put back, the computer told */
 +        if (!states) break;
-+        assert(ms - at > 450u && ms - at < 700u && gm_on() && !heard() && gm_state == 1u && tc_state.scale == scale_before);
-+        mode_bits = 0u; next(); break;
++        assert(ms - at > 450u && ms - at < 700u && gm_on() && !heard() && gm_state == 1u && tc_state.scale == scale_before && tc_state.tonic == 5u);
++        mode_bits = 0u; root_bits = 0u; next(); break;
 +    case 5: /* pads: bottom left = 0, top right = 95; velocity, pressure, bleed silent */
 +        if (ms - at < 300u) break;
 +        ons_at = ons; pad_value[3] = 1500u; pad_value[2] = 400u; pad_value[48 + 44] = 3000u; next(); break;
@@ -629,11 +655,11 @@ index e31b6ee..928bb91 100644
 +    case 12: if (ms - at < 400u) break; host_forgets(); mounted = true; tud_mount_cb(); s_at = states; next(); break;
 +    case 13: if (ms - at < 300u) break; tell(0xBFu, GM_CC_STATE, 1u); next(); break;
 +    case 14: if (ms - at < 60u) break; assert(gm_on() && states == s_at + 1u); pad_value[0] = 2500u; next(); break;
-+    case 15: if (ms - at < 60u) break; assert(sounding[0][72]); pad_value[0] = 0u; mode_bits = 1u << 3 | 1u << 1; next(); break;
++    case 15: if (ms - at < 60u) break; assert(sounding[0][72]); pad_value[0] = 0u; mode_bits = 1u << 3; root_bits = 1u << 3; next(); break;
 +    case 16: /* an editor's request that only reads is answered here too; then off: TBOSS again */
 +        if (ms - at < 60u) break;
 +        mark = replies; { static const uint8_t st[1] = {SX_STATE}; request(st, 1); } next(); break;
-+    case 17: if (gm_on() || gm_state) break; assert(replies == mark + 1u && !bad_replies); mode_bits = 0u; next(); break;
++    case 17: if (gm_on() || gm_state) break; assert(replies == mark + 1u && !bad_replies); mode_bits = 0u; root_bits = 0u; next(); break;
 +    case 18: if (ms - at < 2500u || !heard()) break; assert(ts_status.engine_state == TK_ACTIVE); longjmp(finished, 1);
 +    default: assert(0);
 +    }
@@ -642,7 +668,7 @@ index e31b6ee..928bb91 100644
  void tb_snapshot(void) {
      us += 1000u;
      for (uint32_t i = 0; i < 3u; ++i) { uint8_t b; if (sm_pop(&sm_out, &b)) { jack_bytes++; jack_byte(b); } } /* 2.3.3: the TRS jack, ~3 bytes a ms */
-@@ -457,6 +531,9 @@ void tb_snapshot(void) {
+@@ -457,6 +533,9 @@ void tb_snapshot(void) {
       * pause's drain ends before the reply (pause_expected checks that) */
      if (quiet_next && !tm.sysex_ready) { quiet = true; quiet_next = false; }
      if (fuzzing) { fuzz_pass(); return; }
@@ -652,13 +678,13 @@ index e31b6ee..928bb91 100644
      assert(ms < 90000u); /* every phase ends long before */
      switch (phase) {
      case 0: /* started, playing: a progression of a beat per chord (C G Am F) */
-@@ -732,6 +809,11 @@ int main(void) {
+@@ -732,6 +811,11 @@ int main(void) {
                 (unsigned)zlps, (unsigned)fz_late, (unsigned)ons);
          return 0;
      }
 +#if TB_GENRA_MAIN
 +    if (!setjmp(finished)) usb_main();
-+    printf("PASS: GENRA mode: HELLO silent while TBOSS plays, 5 + 12 on (every note ended, the scale put back), pads with velocity and pressure, bleed silent, colors, text, lights and buttons, the cable out and in, off: TBOSS plays on\n");
++    printf("PASS: GENRA mode: HELLO silent while TBOSS plays, C + 5 on (every note ended, the scale put back), pads with velocity and pressure, bleed silent, colors, text, lights and buttons, the cable out and in, off: TBOSS plays on\n");
 +    return 0;
 +#endif
      { /* 2.4.7 (TBR-008): a log past half full (one favorite written over and over), so this start compacts */
