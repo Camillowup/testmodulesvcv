@@ -70,7 +70,7 @@ button{font:inherit;color:inherit}
  <div><h2>Stil, Schritte, Song</h2><p>Regler <b>STYLE</b> wechselt durch alle 70 Stile, die Tonart steht auf der Seite STYLE. Auf <b>STEPS</b> sind die weissen Tasten die 16 Schritte.</p><p>Auf <b>SONG</b> stellt KNOB4 von LOOP auf SONG, die weissen Tasten springen zu einem Teil.</p></div>
  <div><h2>Am PC mit der Tastatur</h2><p>Leertaste PLAY, Enter NEW (halten: alles), Rücktaste UNDO, Pfeil hoch/runter Spur, links/rechts Stil. A bis L und die Reihe darüber spielen Töne.</p></div>
 </section>
-<script id="wk" type="text/plain">
+<script id="wk">
 class Core{
  constructor(bytes,sr,seed){
   const ok=()=>0,env=new Proxy({},{get:(t,k)=>k==="proc_exit"?()=>{throw Error("exit")}:k==="fd_write"?(f,p,n,o)=>{const d=new DataView(this.x.memory.buffer);let s=0;for(let i=0;i<n;i++)s+=d.getUint32(p+8*i+4,true);d.setUint32(o,s,true);return 0}:ok});
@@ -130,7 +130,7 @@ const saved=()=>{try{const s=localStorage.getItem("genra-fm-slots-1");return s?U
 // ---- sound
 const src=$("wk").textContent,seed=()=>Math.random()*4294967295>>>0;
 async function unpack(){const z=Uint8Array.from(atob($("wasm").textContent),c=>c.charCodeAt(0));return new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer()}
-const local=(sr)=>{const C=new Function(src+";return Core")();return new C(bytes,sr,seed())};
+const local=sr=>new Core(bytes,sr,seed());
 async function start(){
  if(starting||ctx&&(port||core))return;starting=true;
  try{
