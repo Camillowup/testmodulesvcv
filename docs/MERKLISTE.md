@@ -14,6 +14,8 @@ schmal wie möglich. Alle Dropdown-Felder wechseln auch per Mausrad.
 
 ## Stand
 
+- 26.12.2026: **GENRA FM**, Browser-Version (Ordner `genra-fm1/`): GENRA CHOPs Generator als Groovebox fürs M-VAVE FM-1, zwei Klangmaschinen pro
+  Spur zum Vergleichen (SPLITTER/DRUM-X, FM6/BEBEN, FM6/FUNKE). Noch keine Firmware fürs Gerät.
 - 22.12.2026: **GENRA Hirn 2.1.0** (Entwurf 3): Schalter STYLE, PATT, LOOP, KIT, BREAK; lernt auch von KISTE, SCHLAG und
   BREAK; Ordner je Art per Rechtsklick; UNDO für alles. Braucht GENRA CHOP 2.42.0 (Anschluss `hirnDo` in dataFromJson).
 - 17.12.2026: **GENRA Hirn 2.0.0** (Ordner `genra-hirn/`): HIRN, die KI neben GENRA CHOP (Entwurf 1). Lernt Stil, BPM und

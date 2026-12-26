@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>GENRA FM · Browser-Version</title>
+<meta name="claude:search" content="GENRA FM is a playable browser version of a groovebox firmware for the M-VAVE FM-1 pocket synth. It shows the device panel with a small colour screen, knobs, buttons and 27 keys; a person taps PLAY and NEW to generate drums, bass, melody and pads in 70 styles, edits steps and compares the sound engines. A dark synthesizer, drum machine and beat generator.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark;--case:#212226;--well:#17181b;--ink:#f2f3f7;--dim:#a3a6b1;--org:#ff8c2a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:#33363d;color:var(--ink);font:16px/1.5 "Roboto Condensed",Roboto,"Arial Narrow",Arial,sans-serif;overflow-x:clip}
+button{font:inherit;color:inherit}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#dev{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;background:var(--case);max-width:1100px;margin:0 auto;display:grid;gap:2.2%;padding:2.4%;border-radius:0 0 34px 34px;
+ grid-template-columns:23fr 25fr 40fr;grid-template-areas:"left scr right" "keys keys keys"}
+#left{grid-area:left;display:grid;grid-template-columns:1fr 1fr;gap:6px;align-content:space-between}
+#scr{grid-area:scr;background:#08080a;border-radius:16px;padding:7px;align-self:center;aspect-ratio:1}
+#scr canvas{width:100%;height:100%;display:block;image-rendering:pixelated;border-radius:6px}
+#right{grid-area:right;display:grid;gap:8px;align-content:space-between}
+#k4{display:grid;grid-template-columns:repeat(4,1fr)}
+#btns{display:grid;grid-template-columns:repeat(6,1fr);gap:7px;background:var(--well);border-radius:14px;padding:9px}
+#oct{grid-column:1/3;display:grid;grid-template-columns:1fr 1fr;gap:7px;background:var(--well);border-radius:14px;padding:9px}
+.k{touch-action:none;cursor:ns-resize;text-align:center;font-size:12px;line-height:1.15;color:var(--dim);background:none;border:0;padding:2px 0}
+.k i{display:block;width:54px;height:54px;margin:5px auto;border-radius:50%;background:#101114;border:3px solid #3a3c43;position:relative}
+.k i::after{content:"";position:absolute;left:50%;top:5px;width:3px;height:14px;margin-left:-1.5px;background:#dfe0e4;border-radius:2px;transform-origin:50% 19px;transform:rotate(var(--a,0deg))}
+.k b{display:block;color:var(--ink);font-size:14px}
+.b{touch-action:none;min-height:50px;border-radius:9px;border:2px solid #383a41;background:#1b1c20;font-size:12px;line-height:1.15;color:var(--dim);padding:3px 0;cursor:pointer;position:relative;overflow:hidden}
+.b b{display:block;color:var(--ink);font-size:14px;position:relative}.b span{position:relative}
+.b::before,.w::before{content:"";position:absolute;inset:0;border-radius:inherit;background:var(--l,#eceef4);opacity:var(--v,0)}
+.k:focus-visible,.b:focus-visible,.w:focus-visible{outline:3px solid var(--org);outline-offset:1px}
+#keys{grid-area:keys;position:relative;background:var(--well);border-radius:18px;height:clamp(180px,25vw,270px);touch-action:none}
+.w{position:absolute;border:0;border-radius:99px;background:#55565c;padding:0;touch-action:none;cursor:pointer;color:#e8e9ee;font-size:14px;font-weight:700;overflow:hidden}
+.w span{position:relative;pointer-events:none}
+.w.lit{color:#17181b}
+.w.bl{background:#3c3d43;height:35%;top:6%}.w.wh{height:51%;top:45%;display:flex;align-items:flex-end;justify-content:center;padding-bottom:3%}
+@media(max-width:760px){
+ #dev{grid-template-columns:1fr 1fr;grid-template-areas:"scr left" "k4 k4" "right right" "keys keys";padding:8px;gap:8px;border-radius:0 0 22px 22px}
+ #scr{align-self:start;padding:4px;border-radius:10px}#left{gap:2px}#right{display:contents}#k4{grid-area:k4}#btns{grid-area:right;padding:6px;gap:5px}
+ .k{font-size:11px}.k i{width:44px;height:44px;margin:3px auto}.k i::after{height:11px;top:4px;transform-origin:50% 15px}.k b{font-size:13px}
+ .b{min-height:46px;font-size:11px}.b b{font-size:13px}#oct{padding:5px;gap:5px}#oct .b{min-height:44px}
+ #keys{height:230px;border-radius:12px}.w{font-size:12px}
+}
+@media(max-height:500px) and (orientation:landscape){
+ #dev{gap:6px;padding:6px 2%;max-width:none}#keys{height:36vh}.k i{width:32px;height:32px;margin:2px auto}.k i::after{height:9px;top:2px;transform-origin:50% 11px}
+ .b{min-height:35px;font-size:10px}.k{font-size:10px}.b b,.k b{font-size:12px}#btns,#oct{padding:5px;gap:4px}#left{gap:0}
+}
+</style>
+<main id="dev" aria-label="GENRA FM">
+ <div id="left"></div>
+ <div id="scr"><canvas id="lcd" width="240" height="240" role="img" aria-label="Bildschirm des FM-1"></canvas></div>
+ <div id="right"><div id="k4"></div><div id="btns"></div></div>
+ <div id="keys"></div>
+</main>
+<style>
+#msg{max-width:1100px;margin:0 auto;padding:12px 18px 0;color:var(--org);font-weight:700}
+#msg:empty{display:none}
+#help{max-width:1100px;margin:0 auto;padding:20px 18px 40px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:8px 40px}
+#help h1{grid-column:1/-1;font-size:32px;line-height:1.05;margin:6px 0 0}
+#help h2{font-size:20px;margin:14px 0 4px}#help p{margin:0 0 8px;max-width:65ch}#help b{color:var(--org)}
+</style>
+<div id="msg" role="status"></div>
+<section id="help">
+ <h1>GENRA FM ausprobieren</h1>
+ <div><h2>Loslegen</h2><p><b>PLAY</b> tippen. <b>NEW</b> tippen macht die gewählte Spur neu, <b>NEW halten</b> alles. <b>UNDO</b> nimmt es zurück.</p><p>Regler: anfassen und nach oben oder unten ziehen, am PC geht auch das Mausrad.</p></div>
+ <div><h2>Klänge vergleichen</h2><p><b>SOUND</b> tippen. <b>KNOB1</b> schaltet um: bei DRUMS zwischen SPLITTER und DRUM-X, bei BASS zwischen FM6 und BEBEN, bei MELODY und PADS zwischen FM6 und FUNKE.</p><p><b>KNOB2</b> wählt den Klang, der Regler <b>TRACK</b> die Spur. Nochmal SOUND zeigt die Lautstärke.</p></div>
+ <div><h2>Stil, Schritte, Song</h2><p>Regler <b>STYLE</b> wechselt durch alle 70 Stile, die Tonart steht auf der Seite STYLE. Auf <b>STEPS</b> sind die weissen Tasten die 16 Schritte.</p><p>Auf <b>SONG</b> stellt KNOB4 von LOOP auf SONG, die weissen Tasten springen zu einem Teil.</p></div>
+ <div><h2>Am PC mit der Tastatur</h2><p>Leertaste PLAY, Enter NEW (halten: alles), Rücktaste UNDO, Pfeil hoch/runter Spur, links/rechts Stil. A bis L und die Reihe darüber spielen Töne.</p></div>
+</section>
+<script id="wk" type="text/plain">
+class Core{
+ constructor(bytes,sr,seed){
+  const ok=()=>0,env=new Proxy({},{get:(t,k)=>k==="proc_exit"?()=>{throw Error("exit")}:k==="fd_write"?(f,p,n,o)=>{const d=new DataView(this.x.memory.buffer);let s=0;for(let i=0;i<n;i++)s+=d.getUint32(p+8*i+4,true);d.setUint32(o,s,true);return 0}:ok});
+  const mod=new WebAssembly.Module(bytes),imp={};
+  for(const i of WebAssembly.Module.imports(mod))(imp[i.module]??={})[i.name]=env[i.name];
+  this.x=new WebAssembly.Instance(mod,imp).exports;
+  this.x._initialize?.();this.x.g_init(sr,seed);this.ver=0;this.pos=32;
+ }
+ audio(L,R){for(let i=0;i<L.length;i++){if(this.pos>=32){this.p=this.x.g_render()>>2;this.pos=0;this.f=new Float32Array(this.x.memory.buffer)}L[i]=this.f[this.p+this.pos];R[i]=this.f[this.p+32+this.pos];this.pos++}}
+ frame(){const p=this.x.g_draw(),l=this.x.g_leds(),m=this.x.memory.buffer,o={fb:m.slice(p,p+115200),led:m.slice(l,l+41)};
+  if(this.x.g_slot_ver()!==this.ver){this.ver=this.x.g_slot_ver();const q=this.x.g_slots();o.slots=m.slice(q,q+8*this.x.g_slot_size())}return o}
+ msg(m){const x=this.x;switch(m[0]){case"t":x.g_turn(m[1],m[2]);break;case"b":x.g_button(m[1],m[2]);break;case"k":x.g_key(m[1],m[2]);break;case"m":x.g_master(m[1]);break;
+  case"s":if(m[1].byteLength===8*x.g_slot_size())new Uint8Array(x.memory.buffer).set(new Uint8Array(m[1]),x.g_slots())}}
+}
+if(typeof registerProcessor==="function")registerProcessor("genra-fm",class extends AudioWorkletProcessor{
+ constructor(o){super();const p=o.processorOptions;this.n=0;this.c=new Core(p.bytes,sampleRate,p.seed);this.port.onmessage=e=>this.c.msg(e.data)}
+ process(i,o){const[L,R]=o[0];this.c.audio(L,R||new Float32Array(L.length));if(++this.n%12===0){const f=this.c.frame();this.port.postMessage(f,[f.fb,f.led])}return true}
+});
+</script>
+<script id="wasm" type="text/plain">/*WASM*/</script>
+<script>
+{
+const $=i=>document.getElementById(i),mk=(p,c,h)=>{const e=document.createElement("button");e.className=c;e.type="button";e.innerHTML=h;p.append(e);return e};
+const say=t=>{$("msg").textContent=t};
+let core=null,port=null,ctx=null,starting=false,queue=[],bytes=null;
+const send=m=>{if(port)port.postMessage(m);else if(core&&ctx)core.msg(m);else{queue.push(m);start()}};
+// ---- the panel
+const btn=[],keys=[];
+const knob=(p,id,top,name)=>{const e=mk(p,"k",`${top}<i></i>${name?`<b>${name}</b>`:""}`);e.setAttribute("aria-label",`${top} ${name}`);let a=0,y=0,x=0,r=0,on=false,vol=.8;
+ const step=d=>{if(!d)return;if(id<0){vol=Math.max(0,Math.min(1,vol+d*.02));e.style.setProperty("--a",(vol*270-135)+"deg");send(["m",vol])}else{a+=d*15;e.style.setProperty("--a",a+"deg");send(["t",id,d])}};
+ if(id<0)e.style.setProperty("--a",(vol*270-135)+"deg");
+ e.onpointerdown=v=>{on=true;y=v.clientY;x=v.clientX;r=0;try{e.setPointerCapture(v.pointerId)}catch{}};
+ e.onpointermove=v=>{if(!on)return;r+=(y-v.clientY+v.clientX-x)/9;y=v.clientY;x=v.clientX;const d=Math.trunc(r);r-=d;step(d)};
+ e.onpointerup=e.onpointercancel=()=>on=false;let w=0;
+ e.addEventListener("wheel",v=>{v.preventDefault();w-=Math.sign(v.deltaY)*Math.min(1,Math.abs(v.deltaY)/40);const d=Math.trunc(w);w-=d;step(d)},{passive:false});
+ e.onkeydown=v=>{const d={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1}[v.key];if(d){v.preventDefault();v.stopPropagation();step(d)}};return e};
+const press=(e,t,i)=>{let d=false;const go=v=>{if(v===d)return;d=v;send([t,i,v?1:0])};
+ e.onpointerdown=v=>{try{e.setPointerCapture(v.pointerId)}catch{}go(true)};e.onpointerup=e.onpointercancel=e.onlostpointercapture=()=>go(false);
+ e.oncontextmenu=v=>v.preventDefault();e.onkeydown=v=>{if((v.key==="Enter"||v.key===" ")&&!v.repeat){v.preventDefault();v.stopPropagation();go(true)}};e.onkeyup=v=>{if(v.key==="Enter"||v.key===" "){v.stopPropagation();go(false)}};e.onblur=()=>go(false)};
+const button=(p,i,top,name,c)=>{const e=mk(p,"b",`<span>${top}</span><b>${name}</b>`);if(c)e.style.setProperty("--l",c);press(e,"b",i);btn[i]=e};
+knob($("left"),-1,"MASTER","VOLUME");knob($("left"),0,"SELECT","TRACK");knob($("left"),1,"PRESETS","STYLE");knob($("left"),2,"ALGORITHM","SOUND");
+const oct=document.createElement("div");oct.id="oct";$("left").append(oct);button(oct,12,"OCT –","UNDO");button(oct,13,"OCT +","NEW");
+for(let i=0;i<4;i++)knob($("k4"),3+i,"KNOB"+(i+1),"");
+[[0,"FX","FX"],[1,"SEL","TRACK"],[2,"ENV","SOUND"],[3,"LFO","LOCK"],[4,"EDIT","MUTE"],[5,"GLO","STYLE"],[6,"HOME","MAIN"],[7,"SAVE","SAVE"],[8,"ARP","SONG"],[9,"SEQ","STEPS"],[10,"PLAY","PLAY","#46dc6e"],[11,"REC","REC","#ff4a4a"]].forEach(b=>button($("btns"),...b));
+{const bl=[1,3,5,8,10,13,15,17,20,22,25];let w=0;for(let k=0;k<27;k++){const b=bl.includes(k),e=mk($("keys"),"w "+(b?"bl":"wh"),b?"":`<span>${w+1}</span>`);
+ e.style.width="4.9%";e.style.left=(1.6+6.1*(b?w-.5:w))+"%";e.setAttribute("aria-label",(b?"Schwarze Taste ":"Weisse Taste ")+(b?bl.indexOf(k)+1:w+1));if(!b)w++;press(e,"k",k);keys[k]=e}}
+// ---- the screen
+const cx=$("lcd").getContext("2d"),img=cx.createImageData(240,240),px=new Uint32Array(img.data.buffer);
+const show=f=>{const a=new Uint16Array(f.fb),l=new Uint8Array(f.led);
+ for(let i=0;i<57600;i++){const c=a[i],r=c>>11,g=c>>5&63,b=c&31;px[i]=0xff000000|(b<<3|b>>2)<<16|(g<<2|g>>4)<<8|(r<<3|r>>2)}
+ cx.putImageData(img,0,0);
+ for(let i=0;i<27;i++){const v=l[i]/255;keys[i].style.setProperty("--v",(v*.95).toFixed(2));keys[i].classList.toggle("lit",v>.35)}
+ for(let i=0;i<14;i++)btn[i].style.setProperty("--v",(l[27+i]/255*.5).toFixed(2));
+ if(f.slots)try{localStorage.setItem("genra-fm-slots-1",btoa(Array.from(new Uint8Array(f.slots),c=>String.fromCharCode(c)).join("")))}catch{}
+};
+const saved=()=>{try{const s=localStorage.getItem("genra-fm-slots-1");return s?Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer:null}catch{return null}};
+// ---- sound
+const src=$("wk").textContent,seed=()=>Math.random()*4294967295>>>0;
+async function unpack(){const z=Uint8Array.from(atob($("wasm").textContent),c=>c.charCodeAt(0));return new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer()}
+const local=(sr)=>{const C=new Function(src+";return Core")();return new C(bytes,sr,seed())};
+async function start(){
+ if(starting||ctx&&(port||core))return;starting=true;
+ try{
+  const AC=window.AudioContext||window.webkitAudioContext;let c;try{c=new AC({sampleRate:44100,latencyHint:"interactive"})}catch{c=new AC()}
+  c.resume();if(!bytes)bytes=await ready;const s=saved();
+  try{
+   const u=URL.createObjectURL(new Blob([src],{type:"text/javascript"}));await c.audioWorklet.addModule(u);
+   const n=new AudioWorkletNode(c,"genra-fm",{numberOfInputs:0,outputChannelCount:[2],processorOptions:{bytes,seed:seed()}});
+   n.port.onmessage=e=>show(e.data);n.onprocessorerror=()=>say("Der Ton ist ausgefallen. Bitte die Seite neu laden.");n.connect(c.destination);
+   if(s)n.port.postMessage(["s",s]);queue.forEach(m=>n.port.postMessage(m));queue=[];ctx=c;port=n.port;
+  }catch(e){ // no worklet here: the older way
+   core=local(c.sampleRate);if(s)core.msg(["s",s]);const p=c.createScriptProcessor(1024,0,2);p.onaudioprocess=v=>core.audio(v.outputBuffer.getChannelData(0),v.outputBuffer.getChannelData(1));
+   p.connect(c.destination);window.keepAlive=p;ctx=c;queue.forEach(m=>core.msg(m));queue=[];setInterval(()=>show(core.frame()),40);
+  }
+ }catch(e){say("GENRA FM konnte nicht starten: "+e.message)}
+ starting=false;
+}
+document.addEventListener("pointerdown",()=>{if(ctx&&ctx.state!=="running")ctx.resume()},true);
+const ready=unpack();
+ready.then(b=>{bytes=b;if(ctx)return;const c=local(44100),L=new Float32Array(1024),s=saved();if(s)c.msg(["s",s]);for(let i=0;i<4;i++)c.audio(L,L);show(c.frame())}).catch(e=>say("Dieser Browser kann GENRA FM nicht laden: "+e.message));
+// ---- the computer's keyboard
+const NOTE={KeyA:0,KeyW:1,KeyS:2,KeyE:3,KeyD:4,KeyR:5,KeyF:6,KeyG:7,KeyY:8,KeyH:9,KeyU:10,KeyJ:11,KeyK:12,KeyO:13,KeyL:14},BT={Space:10,Enter:13,Backspace:12};
+addEventListener("keydown",e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;const c=e.code;if(c in NOTE||c in BT||c.startsWith("Arrow"))e.preventDefault();else return;if(e.repeat&&!c.startsWith("Arrow"))return;
+ if(c in NOTE)send(["k",NOTE[c],1]);else if(c in BT)send(["b",BT[c],1]);else send(["t",/Up|Down/.test(c)?0:1,/Up|Left/.test(c)?-1:1])});
+addEventListener("keyup",e=>{const c=e.code;if(c in NOTE)send(["k",NOTE[c],0]);else if(c in BT)send(["b",BT[c],0])});
+}
+</script>
+</body>
+</html>
