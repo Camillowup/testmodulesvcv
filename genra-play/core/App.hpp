@@ -123,7 +123,7 @@ struct App {
 	int lastKnob;
 	uint32_t knobAt;
 	int brk;                         // the break chosen
-	int cpu;
+	int cpu, note[3];
 	uint32_t now, loadAt;
 
 	// ---- the card

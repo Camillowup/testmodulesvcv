@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # GENRA PLAY. Needs: arm-none-eabi-gcc/g++, python3 with pillow, Roboto Condensed Bold, moth-sdk (tools/get-sdk.sh) and
 # GENRA CHOP's source (Genra-for-Vcv, branch umbau).
-#   make            build/PolyendPlay_GENRA.ppf, for the Polyend Play Rev 1 (MK66)
+#   make            build/PolyendPlay_GENRA_02.ppf, for the Polyend Play Rev 1 (MK66)
 #   make sim        build/sim/genra-play, the same program on a Linux PC
 #   make test       the core alone with sanitizers
 GENRA ?= ../../genra-for-vcv
@@ -32,7 +32,7 @@ build/arm/%.o: core/%.cpp $(wildcard core/*.h*) ; @mkdir -p $(@D); $(CXX) $(CPUF
 build/arm/hh/%.o: $(GENRA)/chop/src/hh/%.cpp ; @mkdir -p $(@D); $(CXX) $(CPUFLAGS) $(CXXF) -Os -g -c $< -o $@
 build/arm/play/%.o: play/%.c $(wildcard play/*.h) core/plat.h ; @mkdir -p $(@D); $(CC) $(CFLAGS) -c $< -o $@
 DRV := $(filter-out $(LPB)/libplay/src/hal_video.o $(LPB)/libplay/src/newlib_stubs.o,$(LP_BASE_OBJ)) $(call lpobj,libplay/src/hal_audio.c libplay/src/audio_out_core.c libplay/src/fat32.c libplay/src/hal_encoder.c libplay/src/hal_leds.c libplay/src/hal_timer.c libplay/src/hal_display_font.c)
-OBJ := build/arm/play/main.o build/arm/play/card.o $(CORE:%=build/arm/%.o) $(HH:%=build/arm/hh/%.o) $(FONTS:%=build/arm/font_%.o)
+OBJ := build/arm/play/main.o build/arm/play/card.o build/arm/play/eve.o $(CORE:%=build/arm/%.o) $(HH:%=build/arm/hh/%.o) $(FONTS:%=build/arm/font_%.o)
 build/genra-play.elf: $(OBJ) $(DRV) play/genra.ld
 	$(CXX) $(CPUFLAGS) -nostartfiles --specs=nano.specs --specs=nosys.specs -Wl,--gc-sections -Tplay/genra.ld -Wl,-Map=build/genra-play.map -o $@ $(DRV) $(OBJ) -lm
 	@if $(NM) $@ | grep -q "_GLOBAL__sub_I"; then echo "static constructors: libplay's start does not run them"; exit 1; fi
@@ -40,7 +40,7 @@ build/genra-play.elf: $(OBJ) $(DRV) play/genra.ld
 image: build/genra-play.elf
 	$(OBJCOPY) -O binary $< build/genra-play.bin
 	$(call LP_IMAGE,build/genra-play.bin,genra-play)
-	$(PYTHON) tools/ppf.py build/genra-play_p0_0xb1000.ppf build/PolyendPlay_GENRA.ppf
+	$(PYTHON) tools/ppf.py build/genra-play_p0_0xb1000.ppf build/PolyendPlay_GENRA_02.ppf
 
 ifneq ($(filter sim,$(MAKECMDGOALS)),)
 include $(LIBPLAY_DIR)/sim/sim.mk
@@ -49,8 +49,8 @@ build/simcore/%.o: core/%.cpp $(wildcard core/*.h*) ; @mkdir -p $(@D); g++ $(CXX
 build/simcore/hh/%.o: $(GENRA)/chop/src/hh/%.cpp ; @mkdir -p $(@D); g++ $(CXXF) -O2 -g -c $< -o $@
 build/simcore/font_%.o: build/fonts/%.eve ; @mkdir -p $(@D); cd build/fonts && objcopy -I binary -O elf64-x86-64 -B i386:x86-64 --rename-section .data=.rodata,alloc,load,readonly,data,contents $(FSYM) $*.eve ../../$@
 SIMO := $(CORE:%=build/simcore/%.o) $(HH:%=build/simcore/hh/%.o) $(FONTS:%=build/simcore/font_%.o)
-$(SIM_O)/app/play/main.o $(SIM_O)/app/play/card.o: play/card.h core/plat.h
-$(SIM_B)/genra-play: $(SIM_O)/app/play/main.o $(SIM_O)/app/play/card.o $(SIMO) $(SIM_BASE_OBJ)
+$(SIM_O)/app/play/main.o $(SIM_O)/app/play/card.o $(SIM_O)/app/play/eve.o: play/eve.h play/card.h core/plat.h
+$(SIM_B)/genra-play: $(SIM_O)/app/play/main.o $(SIM_O)/app/play/card.o $(SIM_O)/app/play/eve.o $(SIMO) $(SIM_BASE_OBJ)
 	g++ -pthread $^ $(SIM_LIBS) -o $@
 sim: $(SIM_B)/genra-play
 endif

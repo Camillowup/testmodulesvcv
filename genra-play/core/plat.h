@@ -45,6 +45,7 @@ void genra_button(int b, int down);                   /* the six at the right: F
 void genra_leds(uint8_t rgb[8][20][3]);
 void genra_draw(void);
 int genra_dirty(void);                                /* the screen wants drawing */
+void genra_note(int speed, int fonts, int lost);     /* how the display does, for the page SAVE */
 void genra_load(int percent);                         /* the processor's load */
 #ifdef __cplusplus
 }

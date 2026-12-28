@@ -480,7 +480,7 @@ void App::dSave() {
 	pl_rect(0, 200, 320, 1, LINE);
 	pl_text(8, 206, FT_M, 0x4f82ff, 0, "LOAD: UPPER LEFT KEY");
 	pl_text(8, 222, FT_M, GN, 0, "SAVE: LOWER LEFT KEY");
-	snprintf(b, 16, "CPU %d%%", cpu);
+	snprintf(b, sizeof b, "0.2   D%d%d%d   CPU %d%%", note[0], note[1], note[2], cpu);
 	pl_text(312, 222, FT_S, 0x5b5e68, 2, b);
 }
 void App::draw() {
@@ -550,4 +550,5 @@ int genra_dirty(void) {
 	return A->dirty;
 }
 void genra_load(int pc) { A->load(pc); }
+void genra_note(int s, int f, int l) { A->note[0] = s, A->note[1] = f, A->note[2] = l; }
 }

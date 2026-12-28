@@ -2,7 +2,7 @@
  * GENRA PLAY on the Polyend Play (Rev 1, MK66), over libplay (MIT). The simulator runs the same file. */
 #include "card.h"
 #include "mk66_regs.h"
-#include "hal_eve_cmd.h"
+#include "eve.h"
 #include "hal_keypad.h"
 #include "hal_buttons_mux.h"
 #include "hal_encoder.h"
@@ -13,10 +13,7 @@
 #ifdef SIM_BUILD
 #include "sim.h"
 /* what the simulator does not have */
-#define eve_cmd_idle() 1
 #define hal_ws2812_busy() 0
-#define hal_display_check() 1
-#define hal_display_recover() 0
 #endif
 
 /* ---- memory */
@@ -35,10 +32,12 @@ static int16_t poolMem[POOLN] __attribute__((section(".sdram_pool"), aligned(32)
 extern const uint8_t font_s_start[], font_s_end[], font_m_start[], font_m_end[], font_l_start[], font_l_end[], font_xl_start[], font_xl_end[], font_xs_start[], font_xs_end[];
 static const struct { const uint8_t *a, *b; uint32_t at; } FONTS[5] = {
 	{ font_s_start, font_s_end, 0x00000 }, { font_m_start, font_m_end, 0x08000 }, { font_l_start, font_l_end, 0x10000 }, { font_xl_start, font_xl_end, 0x20000 }, { font_xs_start, font_xs_end, 0x30000 } };
-static int prim;          /* 1 rectangles, 0 nothing */
-static uint32_t col = ~0u;
-static int words;         /* of the display list, about */
-static void colour(uint32_t c) { if (c != col) { eve_cmdb_word(0x04000000u | (c & 0xFFFFFFu)); col = c; words++; } }
+#define MAXW 2040                 /* the chip holds 2048 */
+static uint32_t list[2052];
+static int words, prim;           /* prim: 1 rectangles, 2 text, 0 nothing begun */
+static uint32_t col;
+static void w_(uint32_t v) { if (words <= 2048) list[words++] = v; }
+static void colour(uint32_t c) { c &= 0xFFFFFFu; if (c != col) { w_(0x04000000u | c); col = c; } }
 static uint32_t v2(int x, int y) { return 0x40000000u | ((uint32_t)(x & 0x7FFF) << 15) | (uint32_t)(y & 0x7FFF); }
 void pl_rect(int x, int y, int w, int h, uint32_t c)
 {
@@ -46,74 +45,69 @@ void pl_rect(int x, int y, int w, int h, uint32_t c)
 	if (y < 0) h += y, y = 0;
 	if (x + w > 320) w = 320 - x;
 	if (y + h > 240) h = 240 - y;
-	if (w <= 0 || h <= 0 || words > 1960) return;
+	if (w <= 0 || h <= 0 || words > MAXW - 6) return;
 	colour(c);
-	if (prim != 1) { eve_cmdb_word(0x0E000008u); eve_cmdb_word(0x1F000009u); prim = 1; words += 2; }
-	eve_cmdb_word(v2(x * 16, y * 16));
-	eve_cmdb_word(v2((x + w - 1) * 16, (y + h - 1) * 16));
-	words += 2;
+	if (prim != 1) { w_(0x0E000008u); w_(0x1F000009u); prim = 1; }
+	w_(v2(x * 16, y * 16));
+	w_(v2((x + w - 1) * 16, (y + h - 1) * 16));
 }
 void pl_line(int x0, int y0, int x1, int y1, int w16, uint32_t c)
 {
-	if (words > 1960) return;
+	if (words > MAXW - 6) return;
 	colour(c);
-	eve_cmdb_word(0x0E000000u | (uint32_t)(w16 / 2));
-	eve_cmdb_word(0x1F000003u);
-	eve_cmdb_word(v2(x0 * 16, y0 * 16));
-	eve_cmdb_word(v2(x1 * 16, y1 * 16));
-	prim = 0, words += 4;
+	w_(0x0E000000u | (uint32_t)(w16 / 2));
+	w_(0x1F000003u);
+	w_(v2(x0 * 16, y0 * 16));
+	w_(v2(x1 * 16, y1 * 16));
+	prim = 0;
 }
 void pl_text(int x, int y, int f, uint32_t c, int al, const char *s)
 {
-	char b[52];
-	int n = 0, w = 0;
+	const uint8_t *F = FONTS[f].a;
+	int first = f == 3 ? 48 : 32, last = f == 3 ? 57 : 126, n = 0, w = 0;
 	for (; s[n] && n < 48; n++) {
-		b[n] = (s[n] >= 32 && s[n] < 127) ? s[n] : '-';
-		w += FONTS[f].a[(int)b[n]];
+		int k = (uint8_t)s[n];
+		w += F[k < first || k > last ? '0' : k];
 	}
-	b[n] = 0;
-	if (!n || words + n > 2000) return;
+	if (!n || words + n > MAXW - 3) return;
 	if (al == 1) x -= w / 2; else if (al == 2) x -= w;
 	if (x + w > 320) x = 320 - w;
 	if (x < 0) x = 0;
 	colour(c);
-	eve_cmdb_word(0xFFFFFF0Cu);
-	eve_cmdb_word((uint32_t)(uint16_t)y << 16 | (uint16_t)x);
-	eve_cmdb_word((uint32_t)(1 + f));
-	eve_cmdb_str(b);
-	prim = 0, words += n + 6;
+	if (prim != 2) { w_(0x1F000001u); prim = 2; }
+	for (int i = 0; i < n; i++) {
+		int k = (uint8_t)s[i];
+		if (k < first || k > last) k = f == 3 ? '0' : '-';
+		if (k != ' ' && x < 320) w_(0x80000000u | (uint32_t)x << 21 | (uint32_t)(y & 511) << 12 | (uint32_t)(1 + f) << 7 | (uint32_t)(k - first));
+		x += F[k];
+	}
 }
 static int fontsUp;
 static void fonts(void)
 {
 	fontsUp = 1;
-	for (int i = 0; i < 5; i++) {
-		int rc = -1;
-		for (int k = 0; k < 3 && rc != 0; k++)
-			rc = hal_display_upload_ramg(FONTS[i].at, FONTS[i].a, (uint32_t)(FONTS[i].b - FONTS[i].a));
-		if (rc != 0) fontsUp = 0;
-	}
+	for (int i = 0; i < 5; i++)
+		if (eve_put(FONTS[i].at, FONTS[i].a, (uint32_t)(FONTS[i].b - FONTS[i].a)) != 0) fontsUp = 0;
 }
+static uint32_t le(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 int genra_words;                  /* the longest list so far (tests) */
 static void frame(void)
 {
-	if (eve_cmd_idle() == 0 || eve_cmdb_begin() != 0) return;
-	eve_cmdb_word(0xFFFFFF00u);
-	eve_cmdb_word(0x02000000u | 0x0a0b0eu);
-	eve_cmdb_word(0x26000007u);
-	prim = 0, col = ~0u, words = 3;
-	for (int i = 0; i < 5; i++) {
-		eve_cmdb_word(0xFFFFFF3Bu);
-		eve_cmdb_word((uint32_t)(1 + i));
-		eve_cmdb_word(FONTS[i].at);
-		eve_cmdb_word(i == 3 ? 48 : 32);
-		words += 5;
+	words = 1, prim = 0, col = 0xFFFFFFu;
+	w_(0x02000000u | 0x0a0b0eu);
+	w_(0x26000007u);
+	for (int i = 0; i < 5; i++) { /* each font's glyphs as the cells of a bitmap */
+		const uint8_t *F = FONTS[i].a;
+		uint32_t st = le(F + 0x84), w = le(F + 0x88), h = le(F + 0x8C);
+		w_(0x05000000u | (uint32_t)(1 + i));
+		w_(0x01000000u | (FONTS[i].at + 0x94u));
+		w_(0x07000000u | 2u << 19 | st << 9 | h);
+		w_(0x08000000u | w << 9 | h);
 	}
 	genra_draw();
+	w_(0);
 	if (words > genra_words) genra_words = words;
-	eve_cmdb_word(0);
-	eve_cmdb_word(0xFFFFFF01u);
-	(void)eve_cmdb_end();
+	(void)eve_list(list, words);
 }
 
 /* ---- knobs: a lone step is noise (the wake filter's idea is Moth's, MIT) */
@@ -178,7 +172,7 @@ int main(void)
 	static uint8_t rgb[8][20][3];
 	pl_mem m = { fastMem, appMem, poolMem, POOLN };
 	uint32_t tLed = 0, tDraw = 0, tLoad = 0, tDisp = 0;
-	int enc, bad = 0;
+	int enc, tries = 0;
 #ifndef SIM_BUILD
 	{ uint32_t v; __asm volatile("vmrs %0, fpscr" : "=r"(v)); v |= (1u << 24) | (1u << 25); __asm volatile("vmsr fpscr, %0" : : "r"(v)); }
 #endif
@@ -186,9 +180,8 @@ int main(void)
 	hal_leds_clear();
 	hal_leds_show();
 	hal_display_init();
-	hal_display_message("GENRA PLAY", "", "", "");
+	(void)eve_start();
 	if (genra_fast_size() > sizeof fastMem || genra_app_size() > sizeof appMem || genra_pool_size() > POOLN) {
-		hal_display_message("GENRA PLAY", "MEMORY", "", "");
 		for (;;) hal_usb_poll();
 	}
 	fonts();
@@ -233,9 +226,10 @@ int main(void)
 		if (now - tLoad >= 200u) { tLoad = now; genra_load((int)(hal_audio_load_avg() / 100u)); }
 		if (now - tDisp >= 1000u) { /* a dead display is started again */
 			tDisp = now;
-			if (hal_display_check()) bad = 0;
-			else if (++bad >= 3) { bad = 0; if (hal_display_recover() == 0) fonts(); }
-			if (!fontsUp) fonts();
+			int lost = eve_lost;
+			eve_watch();
+			if (eve_lost != lost || (!fontsUp && tries++ < 3)) fonts();
+			genra_note(eve_reads ? eve_speed : 9, fontsUp, eve_lost);
 		}
 	}
 }
