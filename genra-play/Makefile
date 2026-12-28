@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # GENRA PLAY. Needs: arm-none-eabi-gcc/g++, python3 with pillow, Roboto Condensed Bold, moth-sdk (tools/get-sdk.sh) and
 # GENRA CHOP's source (Genra-for-Vcv, branch umbau).
-#   make            build/GENRA_PLAY.ppf, for the Polyend Play Rev 1 (MK66)
+#   make            build/PolyendPlay_GENRA.ppf, for the Polyend Play Rev 1 (MK66)
 #   make sim        build/sim/genra-play, the same program on a Linux PC
 #   make test       the core alone with sanitizers
 GENRA ?= ../../genra-for-vcv
@@ -40,7 +40,7 @@ build/genra-play.elf: $(OBJ) $(DRV) play/genra.ld
 image: build/genra-play.elf
 	$(OBJCOPY) -O binary $< build/genra-play.bin
 	$(call LP_IMAGE,build/genra-play.bin,genra-play)
-	(echo ':020000040000FA'; cat build/genra-play_p0_0xb1000.ppf) > build/GENRA_PLAY.ppf
+	$(PYTHON) tools/ppf.py build/genra-play_p0_0xb1000.ppf build/PolyendPlay_GENRA.ppf
 
 ifneq ($(filter sim,$(MAKECMDGOALS)),)
 include $(LIBPLAY_DIR)/sim/sim.mk

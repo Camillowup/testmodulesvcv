@@ -22,8 +22,12 @@ The pads have no labels, so the screen has them:
 - FILL = undo, PATTERNS = song, SAVE = save, COPY = copy the pattern (SHIFT + COPY pastes), VIEW = steps
 - the keys: the upper left one makes something NEW on most pages, the middle one under the screen is PLAY
 
+## The file
+The Play's update menu lists only files in `Firmware` whose names begin with `PolyendPlay`, so do not rename it. For the emergency
+update (reset button) leave exactly one `.ppf` in that folder.
+
 ## Build
-`tools/get-sdk.sh`, then `make GENRA=/path/to/Genra-for-Vcv` (branch `umbau`) makes `build/GENRA_PLAY.ppf`.
+`tools/get-sdk.sh`, then `make GENRA=/path/to/Genra-for-Vcv` (branch `umbau`) makes `build/PolyendPlay_GENRA.ppf`.
 `make sim` builds the simulator, `make test` runs the checks, `test/m4.sh` counts the audio's instructions in QEMU.
 - `core/` no platform code: `Dsp` (the interrupt), `App` (patterns, generators, song), `Store` (card, saving), `Lib` (sorting
   the card, tempo, key), `Panel` (pads, knobs), `Draw` (screen)
