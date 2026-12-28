@@ -265,10 +265,10 @@ index 0000000..abb525e
 +#endif
 diff --git a/src/tb/genra_ui.c b/src/tb/genra_ui.c
 new file mode 100644
-index 0000000..9262adb
+index 0000000..02502e7
 --- /dev/null
 +++ b/src/tb/genra_ui.c
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,76 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later - GENRA mode's screen and lights (genra.h). */
 +#include "genra.h"
 +#include "display.h"
@@ -294,21 +294,27 @@ index 0000000..9262adb
 +    {204,81,0}, {204,159,0}, {170,204,0}, {91,204,0}, {13,204,0}, {0,204,64}, {0,204,142}, {0,187,204},
 +    {0,108,204}, {0,30,204}, {47,0,204}, {125,0,204}, {204,0,204}, {89,59,0}, {204,0,47}, {204,30,0},
 +};
-+/* The brightest a color gets, by Settings > Lights > Brightness: TBOSS's own levels (ui_lights.c). */
-+static const uint8_t level[8] = {4, 8, 14, 22, 32, 44, 58, 74};
++/* The brightest a color gets, by Settings > Lights > Brightness. Third build: more than TBOSS's own levels (at most 74),
++ * for here most pads rest in the palette's dark halves, which were too dark to see; the sum below still limits all. */
++static const uint8_t level[8] = {9, 17, 30, 48, 69, 95, 125, 160};
++/* A pad's three lights together: white is no brighter than a full color and a half. */
++#define GM_PAD_MAX 380u
 +/* The 96 lights together never draw more than TBOSS's own brightest screen (USB gives 500 mA). */
 +#define GM_SUM_MAX (96u * 110u)
++static uint32_t pad_part(uint32_t n, uint32_t k, uint32_t max) {
++    const uint8_t *c = palette[g->color[n]];
++    uint32_t all = (uint32_t)c[0] + c[1] + c[2], v = (uint32_t)c[k] * max / 255u;
++    return all > GM_PAD_MAX ? v * GM_PAD_MAX / all : v;
++}
 +static void pad_lights(uint32_t max, bool dark) {
 +    uint32_t sum = 0u, part = 256u;
-+    for (uint32_t n = 0; !dark && n < TS_KEYS; ++n) for (uint32_t k = 0; k < 3u; ++k) sum += palette[g->color[n]][k] * max / 255u;
++    for (uint32_t n = 0; !dark && n < TS_KEYS; ++n) for (uint32_t k = 0; k < 3u; ++k) sum += pad_part(n, k, max);
 +    if (sum > GM_SUM_MAX) part = GM_SUM_MAX * 256u / sum;
 +    for (uint32_t n = 0; n < TS_KEYS; ++n) {
 +        uint8_t v[3] = {0u, 0u, 0u};
 +        for (uint32_t k = 0; !dark && k < 3u; ++k) {
-+            uint32_t c = palette[g->color[n]][k];
-+            /* the dark halves of the palette darker still: the eye sees LEDs brighter than a screen */
-+            v[k] = (uint8_t)((c * (c + 64u) / 319u * max / 255u) * part / 256u);
-+            if (c && !v[k]) v[k] = 1u;
++            v[k] = (uint8_t)(pad_part(n, k, max) * part / 256u);
++            if (palette[g->color[n]][k] && !v[k]) v[k] = 1u;
 +        }
 +        tl_set_pad(pad_of(n), (tl_rgb){v[0], v[1], v[2]});
 +    }

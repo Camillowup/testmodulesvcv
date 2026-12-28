@@ -4,7 +4,7 @@ A fork of [TBOSS](https://github.com/armandhammer/TBOSS) 2.9 (GPL-3.0-or-later, 
 THY333. TBOSS is unchanged except for one more mode: **hold the root button C and 5 for half a second** and the board is a controller for GENRA
 CHOP in VCV Rack (MAP-X, from GENRA CHOP 2.43.0). The same again: TBOSS plays on. After power-on it is always TBOSS.
 
-- `theoryboard-genra-2.bin` - the firmware (test build, not an official TBOSS image).
+- `theoryboard-genra-3.bin` - the firmware (test build, not an official TBOSS image).
 - `genra-mode.patch` - all changes against TBOSS commit `3b150fb559954539268bde62a46ab537145ac771` (complete source: that
   commit + this patch).
 
@@ -22,5 +22,7 @@ See the head of `src/tb/genra.h` in the patch: pads = channel 1, note 24 * row +
 four lines of text come from the computer on channels 1-6; CC 119 on channel 16 = the mode.
 
 ## Changes
+- 28 Dec 2026, third build: the resting pads in GENRA mode are up to about four times brighter, active ones about twice; the limit for
+  all 96 lights together is unchanged (USB power).
 - 23 Dec 2026, second build: C + 5 instead of 5 + 12 (those two share a touch chip, which reports only one button at a time);
   Settings > About shows `2.9 GENRA`.
