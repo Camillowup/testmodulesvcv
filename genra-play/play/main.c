@@ -172,6 +172,7 @@ int main(void)
 	static uint8_t rgb[8][20][3];
 	pl_mem m = { fastMem, appMem, poolMem, POOLN };
 	uint32_t tLed = 0, tDraw = 0, tLoad = 0, tDisp = 0;
+	uint32_t tests = 0;
 	int enc, tries = 0;
 #ifndef SIM_BUILD
 	{ uint32_t v; __asm volatile("vmrs %0, fpscr" : "=r"(v)); v |= (1u << 24) | (1u << 25); __asm volatile("vmsr fpscr, %0" : : "r"(v)); }
@@ -180,7 +181,20 @@ int main(void)
 	hal_leds_clear();
 	hal_leds_show();
 	hal_display_init();
-	(void)eve_start();
+	(void)eve_start(&tests);
+#ifndef SIM_BUILD
+	/* What the display does with each way, to be seen: red, green, yellow. The first pads tell what was read back:
+	 * the chip answers, then the three ways; green well, red not. */
+	hal_leds_brightness(255);
+	for (int i = 0; i < 4; i++) hal_leds_set_pad(0, i, tests >> i & 1 ? 0 : 90, tests >> i & 1 ? 90 : 0, 0);
+	hal_leds_show();
+	for (int i = 0; i < 3; i++) {
+		static const uint32_t C[3] = { 0xE00000u, 0x00C000u, 0xE0C000u };
+		uint32_t t = hal_millis();
+		eve_colour(i, C[i]);
+		while (hal_millis() - t < 1500u) hal_usb_poll();
+	}
+#endif
 	if (genra_fast_size() > sizeof fastMem || genra_app_size() > sizeof appMem || genra_pool_size() > POOLN) {
 		for (;;) hal_usb_poll();
 	}
@@ -222,14 +236,12 @@ int main(void)
 				for (int c = 0; c < 20; c++) hal_leds_set_pad(r, c, lamp(rgb[r][c][0]), lamp(rgb[r][c][1]), lamp(rgb[r][c][2]));
 			hal_leds_show();
 		}
-		if (now - tDraw >= 45u && genra_dirty()) { tDraw = now; frame(); }
+		if (now - tDraw >= 60u && genra_dirty()) { tDraw = now; frame(); }
 		if (now - tLoad >= 200u) { tLoad = now; genra_load((int)(hal_audio_load_avg() / 100u)); }
-		if (now - tDisp >= 1000u) { /* a dead display is started again */
+		if (now - tDisp >= 1000u) { 
 			tDisp = now;
-			int lost = eve_lost;
-			eve_watch();
-			if (eve_lost != lost || (!fontsUp && tries++ < 3)) fonts();
-			genra_note(eve_reads ? eve_speed : 9, fontsUp, eve_lost);
+			if (!fontsUp && tries++ < 2) fonts();
+			genra_note((int)tests, fontsUp, eve_speed);
 		}
 	}
 }

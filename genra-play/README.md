@@ -5,7 +5,7 @@ songs, 70 styles, seeds), KISTE (loops out of your own music) and a break player
 
 > Unofficial, at your own risk, not affiliated with Polyend. It runs in a simulator and its audio code on an emulated
 > Cortex-M4. **On a real Play (28 Dec 2026) the first file started and lit the pads, but the screen stayed
-> blue; 0.2 draws another way and has not been tried there yet.** It does not run on the Play Rev 2 or the Play+ (another processor).
+> blue, with 0.2 too; 0.3 sends the picture the way that is known to arrive, and has not been tried there yet.** It does not run on the Play Rev 2 or the Play+ (another processor).
 > Nothing of Polyend's firmware is in it.
 
 ## The card
@@ -28,7 +28,7 @@ The Play's update menu lists only files in `Firmware` whose names begin with `Po
 update (reset button) leave exactly one `.ppf` in that folder.
 
 ## Build
-`tools/get-sdk.sh`, then `make GENRA=/path/to/Genra-for-Vcv` (branch `umbau`) makes `build/PolyendPlay_GENRA_02.ppf`.
+`tools/get-sdk.sh`, then `make GENRA=/path/to/Genra-for-Vcv` (branch `umbau`) makes `build/PolyendPlay_GENRA_03.ppf`.
 `make sim` builds the simulator, `make test` runs the checks, `test/m4.sh` counts the audio's instructions in QEMU.
 - `core/` no platform code: `Dsp` (the interrupt), `App` (patterns, generators, song), `Store` (card, saving), `Lib` (sorting
   the card, tempo, key), `Panel` (pads, knobs), `Draw` (screen)
