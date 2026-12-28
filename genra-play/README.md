@@ -4,8 +4,8 @@ GENRA as a firmware of its own for the **Polyend Play, Rev 1 (MK66)**: GENRA CHO
 songs, 70 styles, seeds), KISTE (loops out of your own music) and a break player, on 160 pads. First version, 28 Dec 2026.
 
 > Unofficial, at your own risk, not affiliated with Polyend. It runs in a simulator and its audio code on an emulated
-> Cortex-M4. **On a real Play (28 Dec 2026) the first file started and lit the pads, but the screen stayed
-> blue, with 0.2 too; 0.3 sends the picture the way that is known to arrive, and has not been tried there yet.** It does not run on the Play Rev 2 or the Play+ (another processor).
+> Cortex-M4. **0.3 runs on a real Play Rev 1 (28 Dec 2026): pads, pages and
+> screen; sound and long use are still being tried.** It does not run on the Play Rev 2 or the Play+ (another processor).
 > Nothing of Polyend's firmware is in it.
 
 ## The card
