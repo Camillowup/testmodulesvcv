@@ -2,6 +2,9 @@
 
 Was in welcher Version dazukam (neueste zuerst). Offenes steht in `docs/MERKLISTE.md`.
 
+### GENRA MOSAIK 2.0.0 (eigenes Test-Plugin)
+- Neuer Ordner `genra-mosaik/` mit MOSAIK, einem Sample als Tastatur (Details in `genra-mosaik/CHANGELOG.md`).
+
 ### GENRA KEHLE 2.0.0 (eigenes Test-Plugin)
 - Neuer Ordner `genra-kehle/` mit dem Neon-Vocoder KEHLE (Details in `genra-kehle/CHANGELOG.md`).
 

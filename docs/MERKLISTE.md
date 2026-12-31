@@ -18,6 +18,10 @@ schmal wie möglich. Alle Dropdown-Felder wechseln auch per Mausrad.
   Spur zum Vergleichen (SPLITTER/DRUM-X, FM6/BEBEN, FM6/FUNKE). Noch keine Firmware fürs Gerät.
 - 22.12.2026: **GENRA Hirn 2.1.0** (Entwurf 3): Schalter STYLE, PATT, LOOP, KIT, BREAK; lernt auch von KISTE, SCHLAG und
   BREAK; Ordner je Art per Rechtsklick; UNDO für alles. Braucht GENRA CHOP 2.42.0 (Anschluss `hirnDo` in dataFromJson).
+- 31.12.2026: **GENRA Mosaik 2.0.0** (Ordner `genra-mosaik/`, eigenes Test-Plugin, 32 HP): MOSAIK, ein Sample als Tastatur nach Vorbild
+  Mental Note (Many Heads). In Rack prüfen: Loop aus KISTE (auch NEXT), eigene Songs/Vocals/Ordner, Follow CHOP und gleichzeitig live
+  spielen, SHOT/HOLD, Lautstärke, Klang der 12 Presets. Später evtl. nach GENRA CHOP umziehen (dann hier raus, samt `mosaik.yml`).
+  Wunsch für KISTE (braucht GENRA-CHOP-Bau): Stems von selbst übergeben, heute nur über „Save all four stems as WAV“ oder MUTE.
 - 17.12.2026: **GENRA Hirn 2.0.0** (Ordner `genra-hirn/`): HIRN, die KI neben GENRA CHOP (Entwurf 1). Lernt Stil, BPM und
   Sample-Ordner aus Bastians Entscheidungen, schlägt vor (ERA/STYLE-Felder und BPM von GENRA CHOP), UNDO, FORGET.
   Von aussen: den Ordner kann HIRN nur anzeigen, nicht laden. Später: 9. Seite in MAP-PUSH.

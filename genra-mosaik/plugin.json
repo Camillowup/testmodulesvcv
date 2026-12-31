@@ -1,0 +1,23 @@
+{
+  "slug": "GenraMosaik",
+  "name": "GENRA Mosaik",
+  "version": "2.0.0",
+  "license": "GPL-3.0-only",
+  "brand": "Genra",
+  "author": "Bastian Ofner",
+  "authorEmail": "",
+  "authorUrl": "https://github.com/Camillowup",
+  "pluginUrl": "https://github.com/Camillowup/testmodulesvcv/tree/main/genra-mosaik",
+  "manualUrl": "https://github.com/Camillowup/testmodulesvcv/blob/main/genra-mosaik/README.md",
+  "sourceUrl": "https://github.com/Camillowup/testmodulesvcv/tree/main/genra-mosaik",
+  "donateUrl": "",
+  "changelogUrl": "https://github.com/Camillowup/testmodulesvcv/blob/main/genra-mosaik/CHANGELOG.md",
+  "modules": [
+    {
+      "slug": "Mosaik",
+      "name": "MOSAIK",
+      "description": "A sample becomes a keyboard: cuts songs, vocals and loops into slices and lays each one on the key of its pitch. Takes the loop playing in KISTE, files or whole folders. Follows GENRA CHOP without cables.",
+      "tags": ["Sampler", "Polyphonic"]
+    }
+  ]
+}

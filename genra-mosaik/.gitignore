@@ -1,0 +1,9 @@
+# fetched before each build
+/genra/
+/res/knob/
+/res/dark/knob/
+/build/
+/dist/
+/plugin.*o
+/plugin.dll
+/test/engine_test
